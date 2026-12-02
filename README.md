@@ -34,7 +34,8 @@ npm run dev
 
 1. Push the project (including `vercel.json` and `api/index.ts`) to Vercel.
 2. Set `AUTH_SECRET`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD` in **Project Settings → Environment Variables** (plus optional `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`).
-3. Note: Vercel serverless functions enforce a ~4.5 MB request body limit; larger contracts can be compressed or pasted via **Paste contract text instead**.
+3. To enable **Continue with Google**, create an **OAuth 2.0 Client ID** (Web application) in Google Cloud Console, add `https://<your-vercel-domain>/api/auth/google/callback` (and `http://localhost:3001/api/auth/google/callback` for local use) under **Authorized redirect URIs**, and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in Vercel Environment Variables.
+4. Note: Vercel serverless functions enforce a ~4.5 MB request body limit; larger contracts can be compressed or pasted via **Paste contract text instead**.
 
 ## Scripts
 

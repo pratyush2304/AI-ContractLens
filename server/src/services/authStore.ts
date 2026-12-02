@@ -243,6 +243,96 @@ export function authenticateUser(
   return { user: toPublicUser(stored), token };
 }
 
+export function authenticateGoogleUser(
+  name: string,
+  email: string
+): { user: AuthUser; token: string } {
+  seedDefaultUsers();
+  const cleanEmail = email.toLowerCase().trim();
+  const cleanName = name.trim() || cleanEmail.split('@')[0] || 'Google User';
+
+  let stored = usersByEmail.get(cleanEmail);
+  if (!stored) {
+    stored = {
+      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+      name: cleanName,
+      email: cleanEmail,
+      passwordHash: '',
+      role: 'user',
+      planId: 'pay-per-doc',
+      creditsRemaining: 5,
+      createdAt: new Date().toISOString(),
+    };
+    usersByEmail.set(cleanEmail, stored);
+  }
+
+  const token = signToken({
+    sub: stored.id,
+    email: stored.email,
+    name: stored.name,
+    role: stored.role,
+    exp: Date.now() + TOKEN_TTL_MS,
+  });
+
+  recordAudit({
+    userEmail: stored.email,
+    userRole: stored.role,
+    action: 'LOGIN',
+    detail: `Signed in via Google (${stored.role})`,
+  });
+
+  return { user: toPublicUser(stored), token };
+}
+
+export function createOAuthStateToken(): string {
+  const nonce = crypto.randomBytes(16).toString('base64url');
+  const exp = Date.now() + 10 * 60 * 1000;
+  const payload = Buffer.from(JSON.stringify({ nonce, exp }), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getAuthSecret())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+export function verifyOAuthStateToken(state: string, cookieState: string | null): boolean {
+  if (!state || !cookieState) return false;
+  const sBuf = Buffer.from(state);
+  const cBuf = Buffer.from(cookieState);
+  if (sBuf.length !== cBuf.length || !crypto.timingSafeEqual(sBuf, cBuf)) {
+    return false;
+  }
+  const [payload, sig] = state.split('.');
+  if (!payload || !sig) return false;
+  const expectedSig = crypto
+    .createHmac('sha256', getAuthSecret())
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { exp?: number };
+    return typeof parsed.exp === 'number' && Date.now() <= parsed.exp;
+  } catch {
+    return false;
+  }
+}
+
+export function getCookieValue(req: Request, name: string): string | null {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return null;
+  for (const chunk of cookieHeader.split(';')) {
+    const [k, ...rest] = chunk.trim().split('=');
+    if (k === name) {
+      return decodeURIComponent(rest.join('='));
+    }
+  }
+  return null;
+}
+
 export function setSessionCookie(res: Response, req: Request, token: string): void {
   const isHttps =
     req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';

@@ -226,6 +226,44 @@ textarea {
   border-color: var(--accent-hover);
 }
 
+.status-pill {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+  color: var(--ink-primary);
+  border-radius: 999px;
+  padding: 0.42rem 0.85rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.google-btn {
+  width: 100%;
+  justify-content: center;
+  background: #fff;
+  border-color: var(--border-strong);
+  font-weight: 600;
+  padding: 0.62rem 1rem;
+}
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-block: 1rem;
+  color: var(--ink-muted);
+  font-size: 0.82rem;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: '';
+  flex: 1;
+  border-block-start: 1px solid var(--border-subtle);
+}
+
 /* Main layout */
 .app-main {
   max-inline-size: 1200px;

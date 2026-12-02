@@ -13,7 +13,6 @@ import {
 import { lazy, Suspense, useEffect, useState } from 'react';
 import type {
   AuthUser,
-  BillingPlanId,
   BillingState,
   ContractAnalysis,
   ProviderStatus,
@@ -27,13 +26,10 @@ import {
   fetchProviderStatus,
   fetchSamples,
   logoutUser,
-  selectPlan,
-  topUpCredits,
   type AnalyzerCredentials,
 } from './api/client';
 import { AnalysisDashboard } from './components/AnalysisDashboard';
 import { AuthScreen } from './components/AuthScreen';
-import { PricingModal } from './components/PricingModal';
 import { ProviderModal } from './components/ProviderModal';
 import { UploadWorkspace } from './components/UploadWorkspace';
 
@@ -72,7 +68,6 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [lastRetryAction, setLastRetryAction] = useState<(() => Promise<void>) | null>(null);
 
-  const [pricingOpen, setPricingOpen] = useState(false);
   const [providerOpen, setProviderOpen] = useState(false);
 
   useEffect(() => {
@@ -151,24 +146,6 @@ export function App() {
     });
   };
 
-  const handleSelectPlan = async (planId: BillingPlanId) => {
-    try {
-      const next = await selectPlan(planId);
-      setBilling(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to switch plan.');
-    }
-  };
-
-  const handleTopUpCredits = async () => {
-    try {
-      const next = await topUpCredits(5);
-      setBilling(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add credits.');
-    }
-  };
-
   return (
     <>
       <a href="#main-content" className="skip-link">
@@ -242,18 +219,14 @@ export function App() {
                   </span>
                 </button>
 
-                <button
-                  type="button"
-                  className="pill-btn pill-btn-primary"
-                  onClick={() => setPricingOpen(true)}
-                >
+                <span className="status-pill" aria-label="Remaining document credits">
                   <CreditCard size={15} aria-hidden="true" />
                   <span>
                     {billing.planId === 'agency-monthly' || user.role === 'admin'
-                      ? 'Agency Unlimited'
-                      : `${billing.creditsRemaining} Credits (${billing.planId})`}
+                      ? 'Unlimited Reviews'
+                      : `${billing.creditsRemaining} Credits left`}
                   </span>
-                </button>
+                </span>
 
                 <button
                   type="button"
@@ -374,14 +347,6 @@ export function App() {
         </span>
         <span>Not a law firm · Always confirm material legal decisions with qualified counsel</span>
       </footer>
-
-      <PricingModal
-        open={pricingOpen}
-        billing={billing}
-        onClose={() => setPricingOpen(false)}
-        onSelectPlan={handleSelectPlan}
-        onTopUpCredits={handleTopUpCredits}
-      />
 
       <ProviderModal
         open={providerOpen}

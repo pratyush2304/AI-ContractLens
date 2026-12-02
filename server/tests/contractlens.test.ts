@@ -3,7 +3,12 @@ import http from 'node:http';
 import test from 'node:test';
 import { SAMPLE_CONTRACTS } from '../src/data/sampleContracts.js';
 import { createApp, resetAnalysisCacheForTests } from '../src/index.js';
-import { resetAuthForTests } from '../src/services/authStore.js';
+import {
+  authenticateGoogleUser,
+  createOAuthStateToken,
+  resetAuthForTests,
+  verifyOAuthStateToken,
+} from '../src/services/authStore.js';
 import { resetBillingForTests } from '../src/services/billingStore.js';
 import { analyzeContractHeuristically } from '../src/services/heuristicAnalyzer.js';
 import { compareContractVersions } from '../src/services/versionComparer.js';
@@ -170,5 +175,27 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
       headers: { Authorization: `Bearer ${adminData.token}` },
     });
     assert.equal(overviewRes.status, 200);
+
+    // Self-service plan switching endpoint must be absent
+    const planSelectRes = await fetch(`${baseUrl}/api/billing/select`, {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'agency-monthly' }),
+    });
+    assert.equal(planSelectRes.status, 404);
+
+    // Google OAuth state & provider status checks
+    const authProvidersRes = await fetch(`${baseUrl}/api/auth/providers`);
+    assert.equal(authProvidersRes.status, 200);
+    const providersJson = (await authProvidersRes.json()) as { googleEnabled: boolean };
+    assert.equal(typeof providersJson.googleEnabled, 'boolean');
+
+    const oauthState = createOAuthStateToken();
+    assert.equal(verifyOAuthStateToken(oauthState, oauthState), true);
+    assert.equal(verifyOAuthStateToken(oauthState, 'tampered'), false);
+
+    const googleLogin = authenticateGoogleUser('Priya Agency', 'priya@agency.io');
+    assert.equal(googleLogin.user.role, 'user');
+    assert.equal(googleLogin.user.creditsRemaining, 5);
   });
 });

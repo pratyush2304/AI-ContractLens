@@ -89,6 +89,14 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
 
 // --- Auth APIs ---
 
+export async function fetchAuthProviders(): Promise<{ googleEnabled: boolean }> {
+  const res = await fetch('/api/auth/providers', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  return parseJsonOrThrow<{ googleEnabled: boolean }>(res);
+}
+
 export async function fetchCurrentUser(): Promise<{ user: AuthUser | null }> {
   const res = await fetch('/api/auth/me', {
     credentials: 'include',
@@ -187,26 +195,6 @@ export async function fetchBillingState(): Promise<BillingState> {
   const res = await fetch('/api/billing', {
     credentials: 'include',
     headers: buildAuthHeaders(),
-  });
-  return parseJsonOrThrow<BillingState>(res);
-}
-
-export async function selectPlan(planId: BillingPlanId): Promise<BillingState> {
-  const res = await fetch('/api/billing/select', {
-    method: 'POST',
-    credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ planId }),
-  });
-  return parseJsonOrThrow<BillingState>(res);
-}
-
-export async function topUpCredits(addCredits = 5): Promise<BillingState> {
-  const res = await fetch('/api/billing/select', {
-    method: 'POST',
-    credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ addCredits }),
   });
   return parseJsonOrThrow<BillingState>(res);
 }

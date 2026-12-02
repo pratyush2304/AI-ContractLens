@@ -9,24 +9,26 @@ import type { BillingPlanId, ContractAnalysis, LLMProviderName } from '../../sha
 import { SAMPLE_CONTRACTS } from './data/sampleContracts.js';
 import {
   attachUser,
+  authenticateGoogleUser,
   authenticateUser,
   clearSessionCookie,
+  createOAuthStateToken,
   getAdminMetrics,
   getAllUsersForAdmin,
+  getCookieValue,
   recordAudit,
   registerNewUser,
   requireAdmin,
   requireAuth,
   setSessionCookie,
   updateUserCreditsByAdmin,
+  verifyOAuthStateToken,
   type AuthenticatedRequest,
 } from './services/authStore.js';
 import {
-  addDocumentCredits,
   consumeAnalysisCredit,
   getBillingState,
   hasAnalysisCredit,
-  selectBillingPlan,
   setExactBillingForUser,
 } from './services/billingStore.js';
 import { normalizeContractText, parseUploadedContract } from './services/documentParser.js';
@@ -47,6 +49,7 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 80;
 const analysisCache = new Map<string, CachedAnalysisEntry>();
 const inFlightAnalyses = new Map<string, Promise<ContractAnalysis>>();
+const OAUTH_STATE_COOKIE = 'cl_oauth_state';
 
 function buildDedupKey(
   userEmail: string,
@@ -58,6 +61,20 @@ function buildDedupKey(
     .createHash('sha256')
     .update(`${userEmail}|${provider}|${model}|${text}`)
     .digest('hex');
+}
+
+function resolveGoogleRedirectUri(req: Request): string {
+  if (process.env.GOOGLE_REDIRECT_URI) {
+    return process.env.GOOGLE_REDIRECT_URI;
+  }
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto =
+    typeof protoHeader === 'string' && protoHeader.length > 0
+      ? protoHeader.split(',')[0].trim()
+      : req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3001';
+  const cleanHost = Array.isArray(host) ? host[0] : host;
+  return `${proto}://${cleanHost}/api/auth/google/callback`;
 }
 
 async function runDeduplicatedAnalysis(params: {
@@ -143,6 +160,12 @@ export function createApp() {
 
   // --- Auth Endpoints ---
 
+  app.get('/api/auth/providers', (_req: Request, res: Response) => {
+    res.json({
+      googleEnabled: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
+    });
+  });
+
   app.get('/api/auth/me', (req: AuthenticatedRequest, res: Response) => {
     res.json({ user: req.user ?? null });
   });
@@ -175,6 +198,115 @@ export function createApp() {
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Sign in failed.';
       return res.status(401).json({ error: message });
+    }
+  });
+
+  app.get('/api/auth/google', (req: Request, res: Response) => {
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+    if (!clientId || !clientSecret) {
+      return res.redirect(
+        '/?auth_error=' +
+          encodeURIComponent(
+            'Google Sign-In is not configured yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in environment variables.'
+          )
+      );
+    }
+
+    const state = createOAuthStateToken();
+    const redirectUri = resolveGoogleRedirectUri(req);
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    res.setHeader(
+      'Set-Cookie',
+      `${OAUTH_STATE_COOKIE}=${encodeURIComponent(state)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${isHttps ? '; Secure' : ''}`
+    );
+
+    const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    authUrl.searchParams.set('client_id', clientId);
+    authUrl.searchParams.set('redirect_uri', redirectUri);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('scope', 'openid email profile');
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('prompt', 'select_account');
+
+    return res.redirect(authUrl.toString());
+  });
+
+  app.get('/api/auth/google/callback', async (req: Request, res: Response) => {
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+    const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+
+    const clearOAuthState = `${OAUTH_STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+
+    if (errorParam) {
+      res.setHeader('Set-Cookie', clearOAuthState);
+      return res.redirect('/?auth_error=' + encodeURIComponent(`Google Sign-In cancelled: ${errorParam}`));
+    }
+
+    const cookieState = getCookieValue(req, OAUTH_STATE_COOKIE);
+    if (!clientId || !clientSecret || !code || !verifyOAuthStateToken(state, cookieState)) {
+      res.setHeader('Set-Cookie', clearOAuthState);
+      return res.redirect('/?auth_error=' + encodeURIComponent('Invalid or expired Google Sign-In state. Please try again.'));
+    }
+
+    try {
+      const redirectUri = resolveGoogleRedirectUri(req);
+      const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: redirectUri,
+          grant_type: 'authorization_code',
+        }),
+      });
+
+      if (!tokenRes.ok) {
+        throw new Error(`Google token exchange failed (${tokenRes.status})`);
+      }
+
+      const tokenJson = (await tokenRes.json()) as { id_token?: string };
+      if (!tokenJson.id_token) {
+        throw new Error('Google did not return an ID token.');
+      }
+
+      const verifyRes = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(tokenJson.id_token)}`
+      );
+      if (!verifyRes.ok) {
+        throw new Error('Unable to verify Google ID token.');
+      }
+
+      const profile = (await verifyRes.json()) as {
+        aud?: string;
+        email?: string;
+        email_verified?: string | boolean;
+        name?: string;
+      };
+
+      if (profile.aud !== clientId) {
+        throw new Error('Google token audience mismatch.');
+      }
+      if (!profile.email || (profile.email_verified !== true && profile.email_verified !== 'true')) {
+        throw new Error('Google account email is missing or unverified.');
+      }
+
+      const { token } = authenticateGoogleUser(profile.name || profile.email, profile.email);
+      const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+      res.setHeader('Set-Cookie', [
+        clearOAuthState,
+        `cl_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 86400}${isHttps ? '; Secure' : ''}`,
+      ]);
+      return res.redirect('/');
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Google Sign-In failed.';
+      res.setHeader('Set-Cookie', clearOAuthState);
+      return res.redirect('/?auth_error=' + encodeURIComponent(msg));
     }
   });
 
@@ -247,18 +379,6 @@ export function createApp() {
     res.json(getBillingState(req.user!.email, req.user!.role === 'admin'));
   });
 
-  app.post('/api/billing/select', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const { planId, addCredits } = req.body as { planId?: BillingPlanId; addCredits?: number };
-    const email = req.user!.email;
-    if (typeof addCredits === 'number' && addCredits > 0) {
-      return res.json(addDocumentCredits(addCredits, email));
-    }
-    if (planId && ['pay-per-doc', 'pro-monthly', 'agency-monthly'].includes(planId)) {
-      return res.json(selectBillingPlan(planId, email));
-    }
-    return res.status(400).json({ error: 'Invalid planId or credit amount.' });
-  });
-
   app.post(
     '/api/analyze/upload',
     requireAuth,
@@ -276,7 +396,7 @@ export function createApp() {
         if (!creditCheck.allowed) {
           return res.status(402).json({
             error:
-              'No document credits remaining. Add pay-per-document credits or switch to a monthly plan.',
+              'No document credits remaining. Please contact an administrator to add credits.',
             billing: creditCheck.billing,
           });
         }
@@ -364,7 +484,7 @@ export function createApp() {
       if (!creditCheck.allowed) {
         return res.status(402).json({
           error:
-            'No document credits remaining. Add pay-per-document credits or switch to a monthly plan.',
+            'No document credits remaining. Please contact an administrator to add credits.',
           billing: creditCheck.billing,
         });
       }
