@@ -255,39 +255,6 @@ textarea {
   gap: 0.42rem;
 }
 
-.google-btn {
-  width: 100%;
-  justify-content: center;
-  background: #fff;
-  border-color: var(--border-strong);
-  font-weight: 600;
-  padding: 0.68rem 1rem;
-  box-shadow: var(--shadow-sm);
-}
-
-.google-btn:hover:not(:disabled) {
-  background: #f8fafc;
-  border-color: #94a3b8;
-}
-
-.auth-divider {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  margin-block: 1rem;
-  color: var(--ink-muted);
-  font-size: 0.8rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.auth-divider::before,
-.auth-divider::after {
-  content: '';
-  flex: 1;
-  border-block-start: 1px solid var(--border-subtle);
-}
-
 .auth-shell {
   max-inline-size: 460px;
   margin-inline: auto;
