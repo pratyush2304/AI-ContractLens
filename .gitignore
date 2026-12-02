@@ -1,7 +1,10 @@
 node_modules/
+dist/
+dist-server/
+build/
 .env
 .env.*
 !.env.example
-dist/
-build/
+.vercel/
 .DS_Store
+*.log

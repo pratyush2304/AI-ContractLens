@@ -122,3 +122,37 @@ export interface SampleContract {
   v2Title?: string;
   v2Text?: string;
 }
+
+export type UserRole = 'user' | 'admin';
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  planId: BillingPlanId;
+  creditsRemaining: number;
+  createdAt: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  userEmail: string;
+  userRole: UserRole;
+  action: 'LOGIN' | 'REGISTER' | 'ANALYZE_UPLOAD' | 'ANALYZE_TEXT' | 'COMPARE_VERSIONS' | 'ADMIN_CREDIT_UPDATE';
+  detail: string;
+  riskLevel?: 'High' | 'Moderate' | 'Low';
+}
+
+export interface AdminOverview {
+  stats: {
+    totalUsers: number;
+    adminUsers: number;
+    totalAnalyses: number;
+    highRiskCount: number;
+    providerDefault: LLMProviderName;
+  };
+  users: AuthUser[];
+  recentActivity: AuditLogEntry[];
+}

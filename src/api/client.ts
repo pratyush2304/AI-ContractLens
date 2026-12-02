@@ -1,4 +1,6 @@
 import type {
+  AdminOverview,
+  AuthUser,
   BillingPlanId,
   BillingState,
   ContractAnalysis,
@@ -14,34 +16,186 @@ export interface AnalyzerCredentials {
   model?: string;
 }
 
-async function parseJsonOrThrow<T>(res: Response): Promise<T> {
-  const data = (await res.json()) as T & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+const TOKEN_STORAGE_KEY = 'contractlens_session_token';
+
+export function getStoredToken(): string | null {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
   }
+}
+
+export function setStoredToken(token: string | null): void {
+  try {
+    if (token) window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    else window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage restriction errors
+  }
+}
+
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  const token = getStoredToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+async function parseJsonOrThrow<T>(res: Response): Promise<T> {
+  const rawBody = await res.text();
+  let parsed: (T & { error?: string }) | null = null;
+
+  if (rawBody) {
+    try {
+      parsed = JSON.parse(rawBody) as T & { error?: string };
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!res.ok) {
+    if (parsed?.error) {
+      throw new Error(parsed.error);
+    }
+    if (res.status === 413) {
+      throw new Error(
+        'File is too large for serverless upload (limit ~4.5 MB on Vercel). Please compress the PDF or paste the contract text instead.'
+      );
+    }
+    if (res.status === 404 || res.status === 405) {
+      throw new Error(
+        `API endpoint returned HTTP ${res.status}. Make sure the ContractLens backend / Vercel API route is deployed and reachable.`
+      );
+    }
+    const snippet = rawBody.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+    throw new Error(
+      snippet
+        ? `Server error (HTTP ${res.status}): ${snippet}`
+        : `Request failed with HTTP ${res.status}`
+    );
+  }
+
+  if (!parsed) {
+    throw new Error(
+      'Server returned an unexpected non-JSON response. Please verify the API deployment and try again.'
+    );
+  }
+
+  return parsed;
+}
+
+// --- Auth APIs ---
+
+export async function fetchCurrentUser(): Promise<{ user: AuthUser | null }> {
+  const res = await fetch('/api/auth/me', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  return parseJsonOrThrow<{ user: AuthUser | null }>(res);
+}
+
+export async function loginUser(payload: {
+  email: string;
+  password: string;
+}): Promise<{ user: AuthUser; token: string; billing: BillingState }> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonOrThrow<{ user: AuthUser; token: string; billing: BillingState }>(res);
+  setStoredToken(data.token);
   return data;
 }
 
+export async function registerUser(payload: {
+  name: string;
+  email: string;
+  password: string;
+}): Promise<{ user: AuthUser; token: string; billing: BillingState }> {
+  const res = await fetch('/api/auth/register', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonOrThrow<{ user: AuthUser; token: string; billing: BillingState }>(res);
+  setStoredToken(data.token);
+  return data;
+}
+
+export async function logoutUser(): Promise<void> {
+  try {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    });
+  } finally {
+    setStoredToken(null);
+  }
+}
+
+// --- Admin APIs ---
+
+export async function fetchAdminOverview(): Promise<AdminOverview> {
+  const res = await fetch('/api/admin/overview', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  return parseJsonOrThrow<AdminOverview>(res);
+}
+
+export async function adminUpdateUserCredits(payload: {
+  userId: string;
+  creditsRemaining?: number;
+  planId?: BillingPlanId;
+}): Promise<{ user: AuthUser }> {
+  const res = await fetch('/api/admin/users/credits', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<{ user: AuthUser }>(res);
+}
+
+// --- Core Contract APIs ---
+
 export async function fetchSamples(): Promise<SampleContract[]> {
-  const res = await fetch('/api/samples');
+  const res = await fetch('/api/samples', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
   const data = await parseJsonOrThrow<{ samples: SampleContract[] }>(res);
   return data.samples;
 }
 
 export async function fetchProviderStatus(): Promise<ProviderStatus> {
-  const res = await fetch('/api/providers');
+  const res = await fetch('/api/providers', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
   return parseJsonOrThrow<ProviderStatus>(res);
 }
 
 export async function fetchBillingState(): Promise<BillingState> {
-  const res = await fetch('/api/billing');
+  const res = await fetch('/api/billing', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
   return parseJsonOrThrow<BillingState>(res);
 }
 
 export async function selectPlan(planId: BillingPlanId): Promise<BillingState> {
   const res = await fetch('/api/billing/select', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ planId }),
   });
   return parseJsonOrThrow<BillingState>(res);
@@ -50,7 +204,8 @@ export async function selectPlan(planId: BillingPlanId): Promise<BillingState> {
 export async function topUpCredits(addCredits = 5): Promise<BillingState> {
   const res = await fetch('/api/billing/select', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ addCredits }),
   });
   return parseJsonOrThrow<BillingState>(res);
@@ -60,6 +215,13 @@ export async function analyzeUploadedFile(
   file: File,
   creds: AnalyzerCredentials
 ): Promise<{ analysis: ContractAnalysis; billing: BillingState }> {
+  if (file.size === 0) {
+    throw new Error('The selected file is empty. Please choose a valid PDF, DOCX, or TXT contract.');
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    throw new Error('File exceeds the 10 MB upload limit. Please compress the file or paste the contract text.');
+  }
+
   const form = new FormData();
   form.append('file', file);
   form.append('provider', creds.provider);
@@ -68,6 +230,8 @@ export async function analyzeUploadedFile(
 
   const res = await fetch('/api/analyze/upload', {
     method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders(),
     body: form,
   });
   return parseJsonOrThrow<{ analysis: ContractAnalysis; billing: BillingState }>(res);
@@ -79,7 +243,8 @@ export async function analyzeTextOrSample(
 ): Promise<{ analysis: ContractAnalysis; billing: BillingState }> {
   const res = await fetch('/api/analyze/text', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       ...payload,
       provider: creds.provider,
@@ -108,6 +273,8 @@ export async function compareVersions(params: {
 
   const res = await fetch('/api/compare', {
     method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders(),
     body: form,
   });
   const data = await parseJsonOrThrow<{ comparison: VersionComparisonResult }>(res);

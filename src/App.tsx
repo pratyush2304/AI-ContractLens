@@ -3,12 +3,15 @@ import {
   CreditCard,
   FileSearch,
   GitCompare,
+  LogOut,
   Scale,
   Settings2,
+  Shield,
   ShieldCheck,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type {
+  AuthUser,
   BillingPlanId,
   BillingState,
   ContractAnalysis,
@@ -19,21 +22,28 @@ import {
   analyzeTextOrSample,
   analyzeUploadedFile,
   fetchBillingState,
+  fetchCurrentUser,
   fetchProviderStatus,
   fetchSamples,
+  logoutUser,
   selectPlan,
   topUpCredits,
   type AnalyzerCredentials,
 } from './api/client';
+import { AdminDashboard } from './components/AdminDashboard';
 import { AnalysisDashboard } from './components/AnalysisDashboard';
+import { AuthScreen } from './components/AuthScreen';
 import { PricingModal } from './components/PricingModal';
 import { ProviderModal } from './components/ProviderModal';
 import { UploadWorkspace } from './components/UploadWorkspace';
 import { VersionCompareView } from './components/VersionCompareView';
 
-type AppView = 'analyze' | 'compare';
+type AppView = 'analyze' | 'compare' | 'admin';
 
 export function App() {
+  const [authChecking, setAuthChecking] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(null);
+
   const [view, setView] = useState<AppView>('analyze');
   const [samples, setSamples] = useState<SampleContract[]>([]);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
@@ -59,12 +69,40 @@ export function App() {
   const [providerOpen, setProviderOpen] = useState(false);
 
   useEffect(() => {
-    void Promise.all([
-      fetchSamples().then(setSamples).catch(() => undefined),
-      fetchProviderStatus().then(setProviderStatus).catch(() => undefined),
-      fetchBillingState().then(setBilling).catch(() => undefined),
-    ]);
+    void (async () => {
+      try {
+        const [{ user: me }] = await Promise.all([
+          fetchCurrentUser(),
+          fetchSamples().then(setSamples).catch(() => undefined),
+          fetchProviderStatus().then(setProviderStatus).catch(() => undefined),
+        ]);
+        if (me) {
+          setUser(me);
+          fetchBillingState().then(setBilling).catch(() => undefined);
+        }
+      } catch {
+        // Stay unauthenticated on check failure
+      } finally {
+        setAuthChecking(false);
+      }
+    })();
   }, []);
+
+  const handleAuthenticated = (signedInUser: AuthUser, nextBilling: BillingState) => {
+    setUser(signedInUser);
+    setBilling(nextBilling);
+    setError(null);
+    setView(signedInUser.role === 'admin' ? 'admin' : 'analyze');
+  };
+
+  const handleLogout = async () => {
+    await logoutUser();
+    setUser(null);
+    setAnalysis(null);
+    setCompareSeed(null);
+    setError(null);
+    setView('analyze');
+  };
 
   const handleUploadFile = async (file: File) => {
     setLoading(true);
@@ -153,53 +191,79 @@ export function App() {
             </div>
           </div>
 
-          <nav className="mode-nav" aria-label="Primary workspace views">
-            <button
-              type="button"
-              aria-pressed={view === 'analyze'}
-              onClick={() => setView('analyze')}
-            >
-              <FileSearch size={16} aria-hidden="true" />
-              Analyze Contract
-            </button>
-            <button
-              type="button"
-              aria-pressed={view === 'compare'}
-              onClick={() => setView('compare')}
-            >
-              <GitCompare size={16} aria-hidden="true" />
-              Compare Versions
-            </button>
-          </nav>
+          {user && (
+            <>
+              <nav className="mode-nav" aria-label="Primary workspace views">
+                <button
+                  type="button"
+                  aria-pressed={view === 'analyze'}
+                  onClick={() => setView('analyze')}
+                >
+                  <FileSearch size={16} aria-hidden="true" />
+                  Analyze Contract
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={view === 'compare'}
+                  onClick={() => setView('compare')}
+                >
+                  <GitCompare size={16} aria-hidden="true" />
+                  Compare Versions
+                </button>
+                {user.role === 'admin' && (
+                  <button
+                    type="button"
+                    aria-pressed={view === 'admin'}
+                    onClick={() => setView('admin')}
+                  >
+                    <Shield size={16} aria-hidden="true" />
+                    Admin Console
+                  </button>
+                )}
+              </nav>
 
-          <div className="header-actions">
-            <button
-              type="button"
-              className="pill-btn"
-              onClick={() => setProviderOpen(true)}
-            >
-              <Settings2 size={15} aria-hidden="true" />
-              <span>
-                Engine:{' '}
-                {credentials.provider === 'auto'
-                  ? providerStatus?.activeDefault ?? 'Demo'
-                  : credentials.provider}
-              </span>
-            </button>
+              <div className="header-actions">
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => setProviderOpen(true)}
+                >
+                  <Settings2 size={15} aria-hidden="true" />
+                  <span>
+                    Engine:{' '}
+                    {credentials.provider === 'auto'
+                      ? providerStatus?.activeDefault ?? 'Demo'
+                      : credentials.provider}
+                  </span>
+                </button>
 
-            <button
-              type="button"
-              className="pill-btn pill-btn-primary"
-              onClick={() => setPricingOpen(true)}
-            >
-              <CreditCard size={15} aria-hidden="true" />
-              <span>
-                {billing.planId === 'agency-monthly'
-                  ? 'Agency Unlimited'
-                  : `${billing.creditsRemaining} Credits (${billing.planId})`}
-              </span>
-            </button>
-          </div>
+                <button
+                  type="button"
+                  className="pill-btn pill-btn-primary"
+                  onClick={() => setPricingOpen(true)}
+                >
+                  <CreditCard size={15} aria-hidden="true" />
+                  <span>
+                    {billing.planId === 'agency-monthly' || user.role === 'admin'
+                      ? 'Agency Unlimited'
+                      : `${billing.creditsRemaining} Credits (${billing.planId})`}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={handleLogout}
+                  aria-label={`Sign out (${user.name}, ${user.email})`}
+                >
+                  <LogOut size={15} aria-hidden="true" />
+                  <span>
+                    Sign out ({user.name} · {user.role})
+                  </span>
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </header>
 
@@ -222,37 +286,49 @@ export function App() {
           </div>
         )}
 
-        {view === 'analyze' && !analysis && (
-          <UploadWorkspace
-            samples={samples}
-            loading={loading}
-            onUploadFile={handleUploadFile}
-            onAnalyzeText={handleAnalyzeText}
-            onAnalyzeSample={handleAnalyzeSample}
-          />
-        )}
+        {authChecking ? (
+          <div className="card">
+            <p style={{ margin: 0 }}>Checking session…</p>
+          </div>
+        ) : !user ? (
+          <AuthScreen onAuthenticated={handleAuthenticated} />
+        ) : (
+          <>
+            {view === 'analyze' && !analysis && (
+              <UploadWorkspace
+                samples={samples}
+                loading={loading}
+                onUploadFile={handleUploadFile}
+                onAnalyzeText={handleAnalyzeText}
+                onAnalyzeSample={handleAnalyzeSample}
+              />
+            )}
 
-        {view === 'analyze' && analysis && (
-          <AnalysisDashboard
-            analysis={analysis}
-            onReset={() => {
-              setAnalysis(null);
-              setError(null);
-            }}
-            onOpenCompareWithCurrent={(current) => {
-              setCompareSeed({ text: current.rawTextPreview, name: current.documentName });
-              setView('compare');
-            }}
-          />
-        )}
+            {view === 'analyze' && analysis && (
+              <AnalysisDashboard
+                analysis={analysis}
+                onReset={() => {
+                  setAnalysis(null);
+                  setError(null);
+                }}
+                onOpenCompareWithCurrent={(current) => {
+                  setCompareSeed({ text: current.rawTextPreview, name: current.documentName });
+                  setView('compare');
+                }}
+              />
+            )}
 
-        {view === 'compare' && (
-          <VersionCompareView
-            key={compareSeed?.name || 'default-compare'}
-            samples={samples}
-            initialV1Text={compareSeed?.text ?? ''}
-            initialV1Name={compareSeed?.name ?? 'Version 1 (Original)'}
-          />
+            {view === 'compare' && (
+              <VersionCompareView
+                key={compareSeed?.name || 'default-compare'}
+                samples={samples}
+                initialV1Text={compareSeed?.text ?? ''}
+                initialV1Name={compareSeed?.name ?? 'Version 1 (Original)'}
+              />
+            )}
+
+            {view === 'admin' && user.role === 'admin' && <AdminDashboard />}
+          </>
         )}
       </main>
 

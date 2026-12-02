@@ -1,16 +1,31 @@
 import cors from 'cors';
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BillingPlanId, LLMProviderName } from '../../shared/types.js';
 import { SAMPLE_CONTRACTS } from './data/sampleContracts.js';
 import {
+  attachUser,
+  authenticateUser,
+  clearSessionCookie,
+  getAdminMetrics,
+  getAllUsersForAdmin,
+  recordAudit,
+  registerNewUser,
+  requireAdmin,
+  requireAuth,
+  setSessionCookie,
+  updateUserCreditsByAdmin,
+  type AuthenticatedRequest,
+} from './services/authStore.js';
+import {
   addDocumentCredits,
   consumeAnalysisCredit,
   getBillingState,
   selectBillingPlan,
+  setExactBillingForUser,
 } from './services/billingStore.js';
 import { normalizeContractText, parseUploadedContract } from './services/documentParser.js';
 import { analyzeContract, getProviderStatus } from './services/llmAnalyzer.js';
@@ -23,12 +38,106 @@ const upload = multer({
 
 export function createApp() {
   const app = express();
-  app.use(cors());
+  app.set('trust proxy', 1);
+  app.use(cors({ origin: true, credentials: true }));
   app.use(express.json({ limit: '2mb' }));
+  app.use(attachUser);
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, service: 'contractlens-ai', timestamp: new Date().toISOString() });
   });
+
+  // --- Auth Endpoints ---
+
+  app.get('/api/auth/me', (req: AuthenticatedRequest, res: Response) => {
+    res.json({ user: req.user ?? null });
+  });
+
+  app.post('/api/auth/register', (req: Request, res: Response) => {
+    try {
+      const { name, email, password } = req.body as {
+        name?: string;
+        email?: string;
+        password?: string;
+      };
+      const { user, token } = registerNewUser(name ?? '', email ?? '', password ?? '');
+      setSessionCookie(res, req, token);
+      const billing = getBillingState(user.email, user.role === 'admin');
+      return res.status(201).json({ user, token, billing });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Registration failed.';
+      const status = message.includes('already exists') ? 409 : 400;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    try {
+      const { email, password } = req.body as { email?: string; password?: string };
+      const { user, token } = authenticateUser(email ?? '', password ?? '');
+      setSessionCookie(res, req, token);
+      const billing = getBillingState(user.email, user.role === 'admin');
+      return res.json({ user, token, billing });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Sign in failed.';
+      return res.status(401).json({ error: message });
+    }
+  });
+
+  app.post('/api/auth/logout', (_req: Request, res: Response) => {
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  // --- Admin Endpoints ---
+
+  app.get('/api/admin/overview', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    const metrics = getAdminMetrics();
+    const providerStatus = getProviderStatus();
+    const users = getAllUsersForAdmin().map((u) => {
+      const b = getBillingState(u.email, u.role === 'admin');
+      return { ...u, planId: b.planId, creditsRemaining: b.creditsRemaining };
+    });
+
+    res.json({
+      stats: {
+        totalUsers: metrics.totalUsers,
+        adminUsers: metrics.adminUsers,
+        totalAnalyses: metrics.totalAnalyses,
+        highRiskCount: metrics.highRiskCount,
+        providerDefault: providerStatus.activeDefault,
+      },
+      users,
+      recentActivity: metrics.recentActivity,
+    });
+  });
+
+  app.post('/api/admin/users/credits', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { userId, creditsRemaining, planId } = req.body as {
+        userId?: string;
+        creditsRemaining?: number;
+        planId?: BillingPlanId;
+      };
+      if (!userId) {
+        return res.status(400).json({ error: 'userId is required.' });
+      }
+      const updated = updateUserCreditsByAdmin(userId, { creditsRemaining, planId });
+      setExactBillingForUser(updated.email, { creditsRemaining, planId });
+      recordAudit({
+        userEmail: req.user!.email,
+        userRole: req.user!.role,
+        action: 'ADMIN_CREDIT_UPDATE',
+        detail: `Updated ${updated.email} (${updated.planId}, ${updated.creditsRemaining} credits)`,
+      });
+      return res.json({ user: updated });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to update user.';
+      return res.status(404).json({ error: message });
+    }
+  });
+
+  // --- Public Info ---
 
   app.get('/api/providers', (_req: Request, res: Response) => {
     res.json(getProviderStatus());
@@ -38,59 +147,85 @@ export function createApp() {
     res.json({ samples: SAMPLE_CONTRACTS });
   });
 
-  app.get('/api/billing', (_req: Request, res: Response) => {
-    res.json(getBillingState());
+  // --- Protected User Endpoints ---
+
+  app.get('/api/billing', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json(getBillingState(req.user!.email, req.user!.role === 'admin'));
   });
 
-  app.post('/api/billing/select', (req: Request, res: Response) => {
+  app.post('/api/billing/select', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const { planId, addCredits } = req.body as { planId?: BillingPlanId; addCredits?: number };
+    const email = req.user!.email;
     if (typeof addCredits === 'number' && addCredits > 0) {
-      return res.json(addDocumentCredits(addCredits));
+      return res.json(addDocumentCredits(addCredits, email));
     }
     if (planId && ['pay-per-doc', 'pro-monthly', 'agency-monthly'].includes(planId)) {
-      return res.json(selectBillingPlan(planId));
+      return res.json(selectBillingPlan(planId, email));
     }
     return res.status(400).json({ error: 'Invalid planId or credit amount.' });
   });
 
-  app.post('/api/analyze/upload', upload.single('file'), async (req: Request, res: Response) => {
-    try {
-      if (!req.file) {
-        return res.status(400).json({ error: 'No contract file provided. Upload a PDF, DOCX, or TXT file.' });
-      }
+  app.post(
+    '/api/analyze/upload',
+    requireAuth,
+    upload.single('file'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        if (!req.file) {
+          return res
+            .status(400)
+            .json({ error: 'No contract file provided. Upload a PDF, DOCX, or TXT file.' });
+        }
 
-      const creditCheck = consumeAnalysisCredit();
-      if (!creditCheck.allowed) {
-        return res.status(402).json({
-          error: 'No document credits remaining. Add pay-per-document credits or switch to a monthly plan.',
-          billing: creditCheck.billing,
+        const isAdmin = req.user!.role === 'admin';
+        const creditCheck = consumeAnalysisCredit(req.user!.email, isAdmin);
+        if (!creditCheck.allowed) {
+          return res.status(402).json({
+            error:
+              'No document credits remaining. Add pay-per-document credits or switch to a monthly plan.',
+            billing: creditCheck.billing,
+          });
+        }
+
+        const parsed = await parseUploadedContract(
+          req.file.buffer,
+          req.file.originalname,
+          req.file.mimetype
+        );
+
+        const preferredProvider = req.body?.provider as LLMProviderName | undefined;
+        const overrideApiKey =
+          typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : undefined;
+        const overrideModel =
+          typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
+
+        const analysis = await analyzeContract(parsed.text, req.file.originalname, parsed.fileType, {
+          preferredProvider,
+          overrideApiKey,
+          overrideModel,
         });
+
+        recordAudit(
+          {
+            userEmail: req.user!.email,
+            userRole: req.user!.role,
+            action: 'ANALYZE_UPLOAD',
+            detail: `Analyzed ${req.file.originalname} (${parsed.fileType.toUpperCase()})`,
+            riskLevel: analysis.overallRiskLevel,
+          },
+          true
+        );
+
+        return res.json({ analysis, billing: creditCheck.billing });
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Failed to analyze uploaded contract.';
+        return res.status(400).json({ error: message });
       }
-
-      const parsed = await parseUploadedContract(
-        req.file.buffer,
-        req.file.originalname,
-        req.file.mimetype
-      );
-
-      const preferredProvider = req.body?.provider as LLMProviderName | undefined;
-      const overrideApiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : undefined;
-      const overrideModel = typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
-
-      const analysis = await analyzeContract(parsed.text, req.file.originalname, parsed.fileType, {
-        preferredProvider,
-        overrideApiKey,
-        overrideModel,
-      });
-
-      return res.json({ analysis, billing: creditCheck.billing });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to analyze uploaded contract.';
-      return res.status(400).json({ error: message });
     }
-  });
+  );
 
-  app.post('/api/analyze/text', async (req: Request, res: Response) => {
+  app.post('/api/analyze/text', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { text, documentName, sampleId, provider, apiKey, model } = req.body as {
         text?: string;
@@ -117,13 +252,17 @@ export function createApp() {
 
       const normalized = normalizeContractText(targetText);
       if (normalized.length < 40) {
-        return res.status(400).json({ error: 'Please provide at least 40 characters of contract text.' });
+        return res
+          .status(400)
+          .json({ error: 'Please provide at least 40 characters of contract text.' });
       }
 
-      const creditCheck = consumeAnalysisCredit();
+      const isAdmin = req.user!.role === 'admin';
+      const creditCheck = consumeAnalysisCredit(req.user!.email, isAdmin);
       if (!creditCheck.allowed) {
         return res.status(402).json({
-          error: 'No document credits remaining. Add pay-per-document credits or switch to a monthly plan.',
+          error:
+            'No document credits remaining. Add pay-per-document credits or switch to a monthly plan.',
           billing: creditCheck.billing,
         });
       }
@@ -134,6 +273,17 @@ export function createApp() {
         overrideModel: model?.trim(),
       });
 
+      recordAudit(
+        {
+          userEmail: req.user!.email,
+          userRole: req.user!.role,
+          action: 'ANALYZE_TEXT',
+          detail: `Analyzed ${targetName}`,
+          riskLevel: analysis.overallRiskLevel,
+        },
+        true
+      );
+
       return res.json({ analysis, billing: creditCheck.billing });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to analyze contract text.';
@@ -143,17 +293,26 @@ export function createApp() {
 
   app.post(
     '/api/compare',
+    requireAuth,
     upload.fields([
       { name: 'v1File', maxCount: 1 },
       { name: 'v2File', maxCount: 1 },
     ]),
-    async (req: Request, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       try {
         const files = req.files as Record<string, Express.Multer.File[]> | undefined;
-        let v1Text = typeof req.body?.v1Text === 'string' ? normalizeContractText(req.body.v1Text) : '';
-        let v2Text = typeof req.body?.v2Text === 'string' ? normalizeContractText(req.body.v2Text) : '';
-        let v1Name = typeof req.body?.v1Name === 'string' && req.body.v1Name.trim() ? req.body.v1Name.trim() : 'Version 1';
-        let v2Name = typeof req.body?.v2Name === 'string' && req.body.v2Name.trim() ? req.body.v2Name.trim() : 'Version 2';
+        let v1Text =
+          typeof req.body?.v1Text === 'string' ? normalizeContractText(req.body.v1Text) : '';
+        let v2Text =
+          typeof req.body?.v2Text === 'string' ? normalizeContractText(req.body.v2Text) : '';
+        let v1Name =
+          typeof req.body?.v1Name === 'string' && req.body.v1Name.trim()
+            ? req.body.v1Name.trim()
+            : 'Version 1';
+        let v2Name =
+          typeof req.body?.v2Name === 'string' && req.body.v2Name.trim()
+            ? req.body.v2Name.trim()
+            : 'Version 2';
 
         if (files?.v1File?.[0]) {
           const parsed1 = await parseUploadedContract(
@@ -176,21 +335,48 @@ export function createApp() {
 
         if (v1Text.length < 20 || v2Text.length < 20) {
           return res.status(400).json({
-            error: 'Both Version 1 and Version 2 contract texts (or files) are required for comparison.',
+            error:
+              'Both Version 1 and Version 2 contract texts (or files) are required for comparison.',
           });
         }
 
         const comparison = compareContractVersions(v1Text, v2Text, v1Name, v2Name);
+        recordAudit({
+          userEmail: req.user!.email,
+          userRole: req.user!.role,
+          action: 'COMPARE_VERSIONS',
+          detail: `Compared ${v1Name} vs ${v2Name} (delta ${comparison.riskDelta})`,
+        });
         return res.json({ comparison });
       } catch (error) {
-        const message = error instanceof Error ? error.message : 'Failed to compare contract versions.';
+        const message =
+          error instanceof Error ? error.message : 'Failed to compare contract versions.';
         return res.status(400).json({ error: message });
       }
     }
   );
 
-  // Serve built frontend in production
-  if (process.env.NODE_ENV === 'production') {
+  // Always return JSON for unmatched /api routes and Multer/Express errors
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    if (req.path.startsWith('/api')) {
+      const message =
+        err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE'
+          ? 'File exceeds the 10 MB upload limit.'
+          : err instanceof Error
+          ? err.message
+          : 'Unexpected server error.';
+      return res.status(400).json({ error: message });
+    }
+    return next(err);
+  });
+
+  // Serve built frontend in standalone production server (not Vercel serverless)
+  if (process.env.NODE_ENV === 'production' && !process.env.VERCEL) {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
     const distPath = path.resolve(__dirname, '../../../dist');
     app.use(express.static(distPath));
