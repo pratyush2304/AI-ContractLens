@@ -10,17 +10,17 @@ export type PaidPlanId = 'pro-monthly' | 'agency-monthly';
 
 export const PAID_PLAN_CATALOG: Record<
   PaidPlanId,
-  { name: string; amountUsd: number; creditsGranted: number; creditsLabel: string }
+  { name: string; amountInr: number; creditsGranted: number; creditsLabel: string }
 > = {
   'pro-monthly': {
     name: 'Pro Credit Pack',
-    amountUsd: 29,
+    amountInr: 2000,
     creditsGranted: 30,
     creditsLabel: '+30 Document Credits',
   },
   'agency-monthly': {
     name: 'Agency Unlimited',
-    amountUsd: 79,
+    amountInr: 5000,
     creditsGranted: 999,
     creditsLabel: 'Unlimited Document Reviews',
   },
@@ -78,7 +78,7 @@ export function createSandboxCheckoutOrder(
     mode: 'sandbox',
     planId,
     planName: catalog.name,
-    amountUsd: catalog.amountUsd,
+    amountInr: catalog.amountInr,
     creditsLabel: catalog.creditsLabel,
     orderToken,
   };

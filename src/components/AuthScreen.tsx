@@ -1,7 +1,11 @@
 import { AlertCircle, Eye, EyeOff, KeyRound, Lock, ShieldCheck, UserPlus } from 'lucide-react';
-import { useId, useState } from 'react';
+import { lazy, Suspense, useId, useState } from 'react';
 import type { AuthUser, BillingState } from '../../shared/types';
 import { loginUser, registerUser } from '../api/client';
+
+const Hero3DStage = lazy(() =>
+  import('./Hero3DStage').then((m) => ({ default: m.Hero3DStage }))
+);
 
 interface AuthScreenProps {
   onAuthenticated: (user: AuthUser, billing: BillingState) => void;
@@ -68,8 +72,9 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   };
 
   return (
-    <div className="auth-shell">
-      <section className="card card-elevated auth-card" aria-labelledby="auth-heading">
+    <div className="auth-stage-grid">
+      <div className="auth-shell">
+        <section className="card card-elevated auth-card" aria-labelledby="auth-heading">
         <div className="auth-header">
           <h2 id="auth-heading" style={{ margin: 0, fontSize: '1.25rem' }}>
             {mode === 'login' ? 'Sign in' : 'Create account'}
@@ -213,6 +218,21 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           </span>
         </div>
       </section>
+      </div>
+
+      <Suspense
+        fallback={
+          <div className="rams-stage-shell" aria-hidden="true">
+            <div className="rams-viewport-card rams-stage-loading">
+              <div className="rams-webgl-fallback">
+                <p className="rams-fallback-ref">INITIALIZING OPTICAL LENS…</p>
+              </div>
+            </div>
+          </div>
+        }
+      >
+        <Hero3DStage />
+      </Suspense>
     </div>
   );
 }

@@ -25,7 +25,7 @@ const TIERS: {
   {
     id: 'pay-per-doc',
     name: 'Starter Free',
-    price: '$0',
+    price: '₹0',
     cadence: 'on signup',
     badge: 'Included',
     description: 'Try ContractLens AI with 5 starter credits.',
@@ -35,7 +35,7 @@ const TIERS: {
   {
     id: 'pro-monthly',
     name: 'Pro Credit Pack',
-    price: '$29',
+    price: '₹2000',
     cadence: 'one-time / mo',
     badge: 'Popular',
     description: 'Built for active freelancers & growing startups.',
@@ -49,7 +49,7 @@ const TIERS: {
   {
     id: 'agency-monthly',
     name: 'Agency Unlimited',
-    price: '$79',
+    price: '₹5000',
     cadence: 'per month',
     badge: 'Best Value',
     description: 'Unlimited contract reviews for agencies & SMBs.',
@@ -168,7 +168,15 @@ export function CheckoutModal({
         )}
 
         {successMsg && (
-          <div className="privacy-notice" role="status" style={{ background: 'var(--std-bg)', borderColor: 'var(--std-border)', color: 'var(--std-ink)' }}>
+          <div
+            className="privacy-notice"
+            role="status"
+            style={{
+              background: 'var(--std-bg)',
+              borderColor: 'var(--std-border)',
+              color: 'var(--std-ink)',
+            }}
+          >
             <ShieldCheck size={18} aria-hidden="true" style={{ flexShrink: 0 }} />
             <span>{successMsg}</span>
           </div>
@@ -180,7 +188,7 @@ export function CheckoutModal({
               {TIERS.map((tier) => {
                 const isCurrent = billing.planId === tier.id;
                 return (
-                  <div key={tier.id} className="plan-card" data-active={isCurrent}>
+                  <div key={tier.id} className="plan-card tilt-surface" data-active={isCurrent}>
                     <div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
                         <span className="tier-badge">{tier.badge}</span>
@@ -232,7 +240,7 @@ export function CheckoutModal({
               <Lock size={14} aria-hidden="true" />
               <span>
                 {stripeEnabled
-                  ? 'Live Stripe Checkout is enabled for card payments.'
+                  ? 'Live Stripe Checkout is enabled for INR card payments.'
                   : 'Running in Sandbox Checkout mode (add STRIPE_SECRET_KEY in environment variables for live Stripe payments).'}
               </span>
             </div>
@@ -247,7 +255,7 @@ export function CheckoutModal({
                 </div>
               </div>
               <div style={{ fontSize: '1.35rem', fontWeight: 800 }}>
-                ${pendingOrder.amountUsd}.00
+                ₹{pendingOrder.amountInr}
               </div>
             </div>
 
@@ -294,7 +302,7 @@ export function CheckoutModal({
                 <CreditCard size={16} aria-hidden="true" />
                 {loading
                   ? 'Processing Payment…'
-                  : `Confirm Purchase ($${pendingOrder.amountUsd}.00)`}
+                  : `Confirm Purchase (₹${pendingOrder.amountInr})`}
               </button>
             </div>
           </form>

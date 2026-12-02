@@ -203,11 +203,11 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
     assert.equal(createProRes.status, 200);
     const proOrder = (await createProRes.json()) as {
       mode: string;
-      amountUsd: number;
+      amountInr: number;
       orderToken: string;
     };
     assert.equal(proOrder.mode, 'sandbox');
-    assert.equal(proOrder.amountUsd, 29);
+    assert.equal(proOrder.amountInr, 2000);
 
     const confirmProRes = await fetch(`${baseUrl}/api/billing/checkout/confirm`, {
       method: 'POST',
@@ -235,8 +235,8 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
       headers: { ...userHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({ planId: 'agency-monthly' }),
     });
-    const agencyOrder = (await createAgencyRes.json()) as { orderToken: string; amountUsd: number };
-    assert.equal(agencyOrder.amountUsd, 79);
+    const agencyOrder = (await createAgencyRes.json()) as { orderToken: string; amountInr: number };
+    assert.equal(agencyOrder.amountInr, 5000);
 
     const confirmAgencyRes = await fetch(`${baseUrl}/api/billing/checkout/confirm`, {
       method: 'POST',

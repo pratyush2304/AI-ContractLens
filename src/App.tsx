@@ -5,7 +5,6 @@ import {
   GitCompare,
   LogOut,
   RotateCcw,
-  Scale,
   Settings2,
   Shield,
   ShieldCheck,
@@ -197,7 +196,7 @@ export function App() {
         <div className="app-header-inner">
           <div className="brand">
             <div className="brand-mark" aria-hidden="true">
-              <Scale size={19} />
+              <span className="brand-lens-dot" />
             </div>
             <div>
               <p className="brand-title">ContractLens AI</p>

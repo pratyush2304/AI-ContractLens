@@ -179,7 +179,7 @@ export interface CheckoutInitResponse {
   mode: 'stripe' | 'sandbox';
   planId: 'pro-monthly' | 'agency-monthly';
   planName: string;
-  amountUsd: number;
+  amountInr: number;
   creditsLabel: string;
   checkoutUrl?: string;
   orderToken?: string;

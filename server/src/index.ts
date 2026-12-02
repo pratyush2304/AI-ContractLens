@@ -303,10 +303,10 @@ export function createApp() {
           const body = new URLSearchParams({
             mode: 'payment',
             'payment_method_types[0]': 'card',
-            'line_items[0][price_data][currency]': 'usd',
+            'line_items[0][price_data][currency]': 'inr',
             'line_items[0][price_data][product_data][name]': `ContractLens AI — ${catalog.name}`,
             'line_items[0][price_data][product_data][description]': catalog.creditsLabel,
-            'line_items[0][price_data][unit_amount]': String(catalog.amountUsd * 100),
+            'line_items[0][price_data][unit_amount]': String(catalog.amountInr * 100),
             'line_items[0][quantity]': '1',
             customer_email: req.user!.email,
             'metadata[planId]': typedPlan,
@@ -333,7 +333,7 @@ export function createApp() {
             mode: 'stripe',
             planId: typedPlan,
             planName: catalog.name,
-            amountUsd: catalog.amountUsd,
+            amountInr: catalog.amountInr,
             creditsLabel: catalog.creditsLabel,
             checkoutUrl: session.url,
           });
