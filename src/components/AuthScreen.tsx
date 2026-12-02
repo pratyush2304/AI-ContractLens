@@ -1,4 +1,4 @@
-import { AlertCircle, KeyRound, Shield, UserCheck, UserPlus } from 'lucide-react';
+import { AlertCircle, CheckCircle2, KeyRound, Lock, ShieldCheck, UserPlus } from 'lucide-react';
 import { useId, useState } from 'react';
 import type { AuthUser, BillingState } from '../../shared/types';
 import { loginUser, registerUser } from '../api/client';
@@ -36,24 +36,21 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     }
   };
 
-  const fillDemo = (role: 'user' | 'admin') => {
-    setMode('login');
-    setError(null);
-    if (role === 'admin') {
-      setEmail('admin@contractlens.ai');
-      setPassword('Admin@2026');
-    } else {
-      setEmail('demo@contractlens.ai');
-      setPassword('Demo@2026');
-    }
-  };
-
   return (
     <div className="upload-grid">
       <section className="card" aria-labelledby="auth-heading">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '0.75rem',
+            marginBottom: '1rem',
+          }}
+        >
           <h2 id="auth-heading" style={{ margin: 0 }}>
-            {mode === 'login' ? 'Sign in to ContractLens AI' : 'Create your account'}
+            {mode === 'login' ? 'Sign in to ContractLens AI' : 'Create your free account'}
           </h2>
           <div className="mode-nav" role="group" aria-label="Authentication mode">
             <button
@@ -134,7 +131,12 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             />
           </div>
 
-          <button type="submit" className="btn btn-primary" disabled={loading} style={{ width: '100%' }}>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={loading}
+            style={{ width: '100%' }}
+          >
             {mode === 'login' ? (
               <KeyRound size={16} aria-hidden="true" />
             ) : (
@@ -149,60 +151,47 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
         </form>
       </section>
 
-      <aside className="card" aria-labelledby="demo-accounts-heading">
-        <h2 id="demo-accounts-heading" style={{ marginTop: 0, fontSize: '1.1rem' }}>
-          Quick Access &amp; Admin Login
+      <aside className="card" aria-labelledby="benefits-heading">
+        <h2 id="benefits-heading" style={{ marginTop: 0, fontSize: '1.1rem' }}>
+          Review contracts with confidence before you sign
         </h2>
         <p style={{ marginTop: 0, color: 'var(--ink-secondary)', fontSize: '0.9rem' }}>
-          Use a standard user account to test contract reviews, or sign in with the Admin login to
-          manage users, credits, and review activity.
+          Create a free account to start with <strong>5 document review credits</strong>, or sign in
+          to access your workspace.
         </p>
 
         <ul className="sample-list">
           <li className="sample-card">
-            <div className="sample-card-top">
-              <h3>Standard User Login</h3>
-              <span className="sample-audience">role: user</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <CheckCircle2 size={16} color="var(--std-ink)" aria-hidden="true" />
+              <strong>Plain-English Clause &amp; Risk Breakdown</strong>
             </div>
             <p>
-              Email: <code>demo@contractlens.ai</code>
-              <br />
-              Password: <code>Demo@2026</code>
+              Upload PDF or DOCX contracts to spot Net-60 payment traps, auto-renewals, broad IP
+              assignments, and missing safeguards—with verified verbatim citations.
             </p>
-            <div>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => fillDemo('user')}
-              >
-                <UserCheck size={14} aria-hidden="true" />
-                Fill User Credentials
-              </button>
-            </div>
           </li>
 
           <li className="sample-card">
-            <div className="sample-card-top">
-              <h3>Administrator Login</h3>
-              <span className="sample-audience" style={{ background: '#dbeafe', color: '#1e40af' }}>
-                role: admin
-              </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Lock size={16} color="var(--accent)" aria-hidden="true" />
+              <strong>In-Memory Processing &amp; Content Validation</strong>
             </div>
             <p>
-              Email: <code>admin@contractlens.ai</code>
-              <br />
-              Password: <code>Admin@2026</code>
+              Uploaded documents are checked by file signature, processed in memory without disk
+              retention, and never replace qualified legal counsel.
             </p>
-            <div>
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={() => fillDemo('admin')}
-              >
-                <Shield size={14} aria-hidden="true" />
-                Fill Admin Credentials
-              </button>
+          </li>
+
+          <li className="sample-card">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <ShieldCheck size={16} color="var(--accent)" aria-hidden="true" />
+              <strong>Deadlines, Version Diff &amp; Lawyer Prep</strong>
             </div>
+            <p>
+              Export calendar reminders (<code>.ics</code>), compare v1 vs. v2 redlines, and copy
+              prioritized questions to discuss with your attorney.
+            </p>
           </li>
         </ul>
       </aside>

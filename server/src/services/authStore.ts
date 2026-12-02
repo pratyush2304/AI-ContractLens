@@ -98,6 +98,11 @@ function seedDefaultUsers(): void {
 
   const adminEmail = (process.env.ADMIN_EMAIL || 'admin@contractlens.ai').toLowerCase().trim();
   const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@2026';
+  if (process.env.NODE_ENV === 'production' && !process.env.ADMIN_PASSWORD) {
+    console.warn(
+      '[ContractLens AI] Security warning: Set ADMIN_EMAIL, ADMIN_PASSWORD, and AUTH_SECRET in production environment variables.'
+    );
+  }
   usersByEmail.set(adminEmail, {
     id: 'usr-admin-1',
     name: 'ContractLens Admin',
@@ -109,18 +114,21 @@ function seedDefaultUsers(): void {
     createdAt: new Date().toISOString(),
   });
 
-  const demoEmail = (process.env.DEMO_USER_EMAIL || 'demo@contractlens.ai').toLowerCase().trim();
-  const demoPassword = process.env.DEMO_USER_PASSWORD || 'Demo@2026';
-  usersByEmail.set(demoEmail, {
-    id: 'usr-demo-1',
-    name: 'Alex Freelancer',
-    email: demoEmail,
-    passwordHash: hashPassword(demoPassword),
-    role: 'user',
-    planId: 'pay-per-doc',
-    creditsRemaining: 5,
-    createdAt: new Date().toISOString(),
-  });
+  // Only seed a demo user in non-production environments or when explicitly configured
+  if (process.env.NODE_ENV !== 'production' || process.env.DEMO_USER_PASSWORD) {
+    const demoEmail = (process.env.DEMO_USER_EMAIL || 'demo@contractlens.ai').toLowerCase().trim();
+    const demoPassword = process.env.DEMO_USER_PASSWORD || 'Demo@2026';
+    usersByEmail.set(demoEmail, {
+      id: 'usr-demo-1',
+      name: 'Alex Freelancer',
+      email: demoEmail,
+      passwordHash: hashPassword(demoPassword),
+      role: 'user',
+      planId: 'pay-per-doc',
+      creditsRemaining: 5,
+      createdAt: new Date().toISOString(),
+    });
+  }
 }
 
 function toPublicUser(u: StoredUser): AuthUser {
