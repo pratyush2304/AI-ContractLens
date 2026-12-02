@@ -163,9 +163,26 @@ export interface AuditLogEntry {
   timestamp: string;
   userEmail: string;
   userRole: UserRole;
-  action: 'LOGIN' | 'REGISTER' | 'ANALYZE_UPLOAD' | 'ANALYZE_TEXT' | 'COMPARE_VERSIONS' | 'ADMIN_CREDIT_UPDATE';
+  action:
+    | 'LOGIN'
+    | 'REGISTER'
+    | 'ANALYZE_UPLOAD'
+    | 'ANALYZE_TEXT'
+    | 'COMPARE_VERSIONS'
+    | 'PURCHASE_PLAN'
+    | 'ADMIN_CREDIT_UPDATE';
   detail: string;
   riskLevel?: 'High' | 'Moderate' | 'Low';
+}
+
+export interface CheckoutInitResponse {
+  mode: 'stripe' | 'sandbox';
+  planId: 'pro-monthly' | 'agency-monthly';
+  planName: string;
+  amountUsd: number;
+  creditsLabel: string;
+  checkoutUrl?: string;
+  orderToken?: string;
 }
 
 export interface AdminOverview {

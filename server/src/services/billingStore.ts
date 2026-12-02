@@ -1,9 +1,42 @@
-import type { BillingPlanId, BillingState } from '../../../shared/types.js';
-import { syncUserBillingRecord } from './authStore.js';
+import crypto from 'node:crypto';
+import type { BillingPlanId, BillingState, CheckoutInitResponse } from '../../../shared/types.js';
+import {
+  signGenericPayload,
+  syncUserBillingRecord,
+  verifyGenericPayload,
+} from './authStore.js';
+
+export type PaidPlanId = 'pro-monthly' | 'agency-monthly';
+
+export const PAID_PLAN_CATALOG: Record<
+  PaidPlanId,
+  { name: string; amountUsd: number; creditsGranted: number; creditsLabel: string }
+> = {
+  'pro-monthly': {
+    name: 'Pro Credit Pack',
+    amountUsd: 29,
+    creditsGranted: 30,
+    creditsLabel: '+30 Document Credits',
+  },
+  'agency-monthly': {
+    name: 'Agency Unlimited',
+    amountUsd: 79,
+    creditsGranted: 999,
+    creditsLabel: 'Unlimited Document Reviews',
+  },
+};
+
+interface OrderPayload {
+  orderId: string;
+  email: string;
+  planId: PaidPlanId;
+  exp: number;
+}
 
 const billingByUser = new Map<string, BillingState>();
+const redeemedOrderIds = new Set<string>();
 
-function defaultBillingForUser(userKey: string, isAdmin = false): BillingState {
+function defaultBillingForUser(isAdmin = false): BillingState {
   if (isAdmin) {
     return {
       planId: 'agency-monthly',
@@ -18,49 +51,91 @@ function defaultBillingForUser(userKey: string, isAdmin = false): BillingState {
     monthlyLimit: null,
     documentsAnalyzedThisMonth: 0,
   };
-  void userKey;
 }
 
 export function getBillingState(userEmail = 'default', isAdmin = false): BillingState {
   const key = userEmail.toLowerCase().trim();
   const existing = billingByUser.get(key);
   if (existing) return { ...existing };
-  const initial = defaultBillingForUser(key, isAdmin);
+  const initial = defaultBillingForUser(isAdmin);
   billingByUser.set(key, initial);
   return { ...initial };
 }
 
-export function selectBillingPlan(planId: BillingPlanId, userEmail = 'default'): BillingState {
+export function createSandboxCheckoutOrder(
+  userEmail: string,
+  planId: PaidPlanId
+): CheckoutInitResponse {
+  const catalog = PAID_PLAN_CATALOG[planId];
+  const orderToken = signGenericPayload({
+    orderId: `ord_${crypto.randomBytes(10).toString('hex')}`,
+    email: userEmail.toLowerCase().trim(),
+    planId,
+    exp: Date.now() + 30 * 60 * 1000,
+  });
+
+  return {
+    mode: 'sandbox',
+    planId,
+    planName: catalog.name,
+    amountUsd: catalog.amountUsd,
+    creditsLabel: catalog.creditsLabel,
+    orderToken,
+  };
+}
+
+export function redeemPurchaseForUser(
+  userEmail: string,
+  planId: PaidPlanId,
+  uniqueOrderId: string
+): BillingState {
+  if (redeemedOrderIds.has(uniqueOrderId)) {
+    throw new Error('This payment order has already been redeemed.');
+  }
+  redeemedOrderIds.add(uniqueOrderId);
+
   const key = userEmail.toLowerCase().trim();
   const current = getBillingState(key);
-  let next = current;
+  const catalog = PAID_PLAN_CATALOG[planId];
 
-  if (planId === 'pay-per-doc') {
-    next = {
-      ...current,
-      planId: 'pay-per-doc',
-      creditsRemaining: Math.max(current.creditsRemaining, 3),
-      monthlyLimit: null,
-    };
-  } else if (planId === 'pro-monthly') {
-    next = {
-      ...current,
-      planId: 'pro-monthly',
-      creditsRemaining: 30,
-      monthlyLimit: 30,
-    };
-  } else if (planId === 'agency-monthly') {
-    next = {
-      ...current,
-      planId: 'agency-monthly',
-      creditsRemaining: 999,
-      monthlyLimit: null,
-    };
-  }
+  const next: BillingState =
+    planId === 'agency-monthly'
+      ? {
+          ...current,
+          planId: 'agency-monthly',
+          creditsRemaining: 999,
+          monthlyLimit: null,
+        }
+      : {
+          ...current,
+          planId: 'pro-monthly',
+          creditsRemaining: current.creditsRemaining + catalog.creditsGranted,
+          monthlyLimit: 30,
+        };
 
   billingByUser.set(key, next);
   syncUserBillingRecord(key, next.planId, next.creditsRemaining);
   return { ...next };
+}
+
+export function completeSandboxOrder(userEmail: string, orderToken: string): {
+  billing: BillingState;
+  planId: PaidPlanId;
+  orderId: string;
+} {
+  const parsed = verifyGenericPayload<OrderPayload>(orderToken);
+  if (!parsed || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+    throw new Error('Checkout session expired or invalid. Please start checkout again.');
+  }
+  if (parsed.email !== userEmail.toLowerCase().trim()) {
+    throw new Error('Checkout order does not belong to the signed-in user.');
+  }
+  if (!(parsed.planId in PAID_PLAN_CATALOG)) {
+    throw new Error('Unsupported plan selected.');
+  }
+
+  const billing = redeemPurchaseForUser(userEmail, parsed.planId, parsed.orderId);
+  return { billing, planId: parsed.planId, orderId: parsed.orderId };
 }
 
 export function addDocumentCredits(count = 5, userEmail = 'default'): BillingState {
@@ -140,4 +215,5 @@ export function consumeAnalysisCredit(
 
 export function resetBillingForTests(): void {
   billingByUser.clear();
+  redeemedOrderIds.clear();
 }

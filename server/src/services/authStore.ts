@@ -284,10 +284,12 @@ export function authenticateGoogleUser(
   return { user: toPublicUser(stored), token };
 }
 
-export function createOAuthStateToken(): string {
+export function createOAuthStateToken(redirectUri = ''): string {
   const nonce = crypto.randomBytes(16).toString('base64url');
   const exp = Date.now() + 10 * 60 * 1000;
-  const payload = Buffer.from(JSON.stringify({ nonce, exp }), 'utf8').toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ nonce, exp, redirectUri }), 'utf8').toString(
+    'base64url'
+  );
   const sig = crypto
     .createHmac('sha256', getAuthSecret())
     .update(payload)
@@ -295,15 +297,21 @@ export function createOAuthStateToken(): string {
   return `${payload}.${sig}`;
 }
 
-export function verifyOAuthStateToken(state: string, cookieState: string | null): boolean {
-  if (!state || !cookieState) return false;
-  const sBuf = Buffer.from(state);
-  const cBuf = Buffer.from(cookieState);
-  if (sBuf.length !== cBuf.length || !crypto.timingSafeEqual(sBuf, cBuf)) {
-    return false;
+export function verifyOAuthStateToken(
+  state: string,
+  cookieState: string | null
+): { valid: boolean; redirectUri?: string } {
+  if (!state) return { valid: false };
+  // When cookieState is present, enforce double-submit match; if stripped across proxies/Safari, still verify HMAC & exp
+  if (cookieState) {
+    const sBuf = Buffer.from(state);
+    const cBuf = Buffer.from(cookieState);
+    if (sBuf.length !== cBuf.length || !crypto.timingSafeEqual(sBuf, cBuf)) {
+      return { valid: false };
+    }
   }
   const [payload, sig] = state.split('.');
-  if (!payload || !sig) return false;
+  if (!payload || !sig) return { valid: false };
   const expectedSig = crypto
     .createHmac('sha256', getAuthSecret())
     .update(payload)
@@ -311,13 +319,47 @@ export function verifyOAuthStateToken(state: string, cookieState: string | null)
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return false;
+    return { valid: false };
   }
   try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { exp?: number };
-    return typeof parsed.exp === 'number' && Date.now() <= parsed.exp;
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      exp?: number;
+      redirectUri?: string;
+    };
+    if (typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+      return { valid: false };
+    }
+    return { valid: true, redirectUri: parsed.redirectUri };
   } catch {
-    return false;
+    return { valid: false };
+  }
+}
+
+export function signGenericPayload(data: Record<string, unknown>): string {
+  const encoded = Buffer.from(JSON.stringify(data), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getAuthSecret())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyGenericPayload<T>(token: string): T | null {
+  const [encoded, sig] = token.split('.');
+  if (!encoded || !sig) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', getAuthSecret())
+    .update(encoded)
+    .digest('base64url');
+  const sBuf = Buffer.from(sig);
+  const eBuf = Buffer.from(expectedSig);
+  if (sBuf.length !== eBuf.length || !crypto.timingSafeEqual(sBuf, eBuf)) {
+    return null;
+  }
+  try {
+    return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T;
+  } catch {
+    return null;
   }
 }
 

@@ -237,8 +237,21 @@ export function AnalysisDashboard({
       )}
 
       <section className="card summary-banner" aria-labelledby="summary-heading">
-        <div>
-          <div className="risk-score-box" data-level={analysis.overallRiskLevel}>
+        <div className="risk-gauge-wrap" data-level={analysis.overallRiskLevel}>
+          <svg viewBox="0 0 120 120" className="risk-gauge-svg" aria-hidden="true">
+            <circle cx="60" cy="60" r="50" className="risk-gauge-track" />
+            <circle
+              cx="60"
+              cy="60"
+              r="50"
+              className="risk-gauge-fill"
+              style={{
+                strokeDasharray: 314.16,
+                strokeDashoffset: 314.16 * (1 - analysis.overallRiskScore / 100),
+              }}
+            />
+          </svg>
+          <div className="risk-gauge-center">
             <span className="risk-score-number">{analysis.overallRiskScore}</span>
             <span className="risk-score-label">{analysis.overallRiskLevel} Risk</span>
           </div>

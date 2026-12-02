@@ -3,6 +3,7 @@ import type {
   AuthUser,
   BillingPlanId,
   BillingState,
+  CheckoutInitResponse,
   ContractAnalysis,
   LLMProviderName,
   ProviderStatus,
@@ -89,12 +90,20 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
 
 // --- Auth APIs ---
 
-export async function fetchAuthProviders(): Promise<{ googleEnabled: boolean }> {
+export async function fetchAuthProviders(): Promise<{
+  googleEnabled: boolean;
+  googleRedirectUri: string;
+  stripeEnabled: boolean;
+}> {
   const res = await fetch('/api/auth/providers', {
     credentials: 'include',
     headers: buildAuthHeaders(),
   });
-  return parseJsonOrThrow<{ googleEnabled: boolean }>(res);
+  return parseJsonOrThrow<{
+    googleEnabled: boolean;
+    googleRedirectUri: string;
+    stripeEnabled: boolean;
+  }>(res);
 }
 
 export async function fetchCurrentUser(): Promise<{ user: AuthUser | null }> {
@@ -172,6 +181,42 @@ export async function adminUpdateUserCredits(payload: {
   return parseJsonOrThrow<{ user: AuthUser }>(res);
 }
 
+// --- Billing & Checkout APIs ---
+
+export async function fetchBillingState(): Promise<BillingState> {
+  const res = await fetch('/api/billing', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  return parseJsonOrThrow<BillingState>(res);
+}
+
+export async function createCheckoutSession(
+  planId: 'pro-monthly' | 'agency-monthly'
+): Promise<CheckoutInitResponse> {
+  const res = await fetch('/api/billing/checkout/create', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ planId }),
+  });
+  return parseJsonOrThrow<CheckoutInitResponse>(res);
+}
+
+export async function confirmCheckoutPurchase(payload: {
+  orderToken?: string;
+  stripeSessionId?: string;
+  cardLast4?: string;
+}): Promise<{ billing: BillingState; planId: 'pro-monthly' | 'agency-monthly' }> {
+  const res = await fetch('/api/billing/checkout/confirm', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<{ billing: BillingState; planId: 'pro-monthly' | 'agency-monthly' }>(res);
+}
+
 // --- Core Contract APIs ---
 
 export async function fetchSamples(): Promise<SampleContract[]> {
@@ -191,14 +236,6 @@ export async function fetchProviderStatus(): Promise<ProviderStatus> {
   return parseJsonOrThrow<ProviderStatus>(res);
 }
 
-export async function fetchBillingState(): Promise<BillingState> {
-  const res = await fetch('/api/billing', {
-    credentials: 'include',
-    headers: buildAuthHeaders(),
-  });
-  return parseJsonOrThrow<BillingState>(res);
-}
-
 export async function analyzeUploadedFile(
   file: File,
   creds: AnalyzerCredentials
@@ -207,7 +244,9 @@ export async function analyzeUploadedFile(
     throw new Error('The selected file is empty. Please choose a valid PDF, DOCX, or TXT contract.');
   }
   if (file.size > 10 * 1024 * 1024) {
-    throw new Error('File exceeds the 10 MB upload limit. Please compress the file or paste the contract text.');
+    throw new Error(
+      'File exceeds the 10 MB upload limit. Please compress the file or paste the contract text.'
+    );
   }
 
   const form = new FormData();

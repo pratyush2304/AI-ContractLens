@@ -184,15 +184,79 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
     });
     assert.equal(planSelectRes.status, 404);
 
-    // Google OAuth state & provider status checks
+    // Google OAuth state & provider status checks (works with or without cross-site cookie)
     const authProvidersRes = await fetch(`${baseUrl}/api/auth/providers`);
     assert.equal(authProvidersRes.status, 200);
-    const providersJson = (await authProvidersRes.json()) as { googleEnabled: boolean };
+    const providersJson = (await authProvidersRes.json()) as {
+      googleEnabled: boolean;
+      googleRedirectUri: string;
+    };
     assert.equal(typeof providersJson.googleEnabled, 'boolean');
+    assert.match(providersJson.googleRedirectUri, /\/api\/auth\/google\/callback$/);
 
-    const oauthState = createOAuthStateToken();
-    assert.equal(verifyOAuthStateToken(oauthState, oauthState), true);
-    assert.equal(verifyOAuthStateToken(oauthState, 'tampered'), false);
+    const oauthState = createOAuthStateToken('http://localhost:3001/api/auth/google/callback');
+    const okWithCookie = verifyOAuthStateToken(oauthState, oauthState);
+    assert.equal(okWithCookie.valid, true);
+    assert.equal(okWithCookie.redirectUri, 'http://localhost:3001/api/auth/google/callback');
+    const okWithoutCookie = verifyOAuthStateToken(oauthState, null);
+    assert.equal(okWithoutCookie.valid, true);
+    assert.equal(verifyOAuthStateToken(oauthState, 'tampered').valid, false);
+
+    // Purchase checkout flow for the 2 paid credit tiers (Pro +30 credits & Agency Unlimited)
+    const createProRes = await fetch(`${baseUrl}/api/billing/checkout/create`, {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'pro-monthly' }),
+    });
+    assert.equal(createProRes.status, 200);
+    const proOrder = (await createProRes.json()) as {
+      mode: string;
+      amountUsd: number;
+      orderToken: string;
+    };
+    assert.equal(proOrder.mode, 'sandbox');
+    assert.equal(proOrder.amountUsd, 29);
+
+    const confirmProRes = await fetch(`${baseUrl}/api/billing/checkout/confirm`, {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderToken: proOrder.orderToken, cardLast4: '4242' }),
+    });
+    assert.equal(confirmProRes.status, 200);
+    const confirmedPro = (await confirmProRes.json()) as {
+      billing: { planId: string; creditsRemaining: number };
+    };
+    assert.equal(confirmedPro.billing.planId, 'pro-monthly');
+    assert.equal(confirmedPro.billing.creditsRemaining, 33); // 3 left + 30 purchased
+
+    // Replay of same orderToken must be rejected
+    const replayRes = await fetch(`${baseUrl}/api/billing/checkout/confirm`, {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderToken: proOrder.orderToken }),
+    });
+    assert.equal(replayRes.status, 400);
+
+    // Purchase Agency Unlimited tier
+    const createAgencyRes = await fetch(`${baseUrl}/api/billing/checkout/create`, {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'agency-monthly' }),
+    });
+    const agencyOrder = (await createAgencyRes.json()) as { orderToken: string; amountUsd: number };
+    assert.equal(agencyOrder.amountUsd, 79);
+
+    const confirmAgencyRes = await fetch(`${baseUrl}/api/billing/checkout/confirm`, {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderToken: agencyOrder.orderToken }),
+    });
+    assert.equal(confirmAgencyRes.status, 200);
+    const confirmedAgency = (await confirmAgencyRes.json()) as {
+      billing: { planId: string; creditsRemaining: number };
+    };
+    assert.equal(confirmedAgency.billing.planId, 'agency-monthly');
+    assert.equal(confirmedAgency.billing.creditsRemaining, 999);
 
     const googleLogin = authenticateGoogleUser('Priya Agency', 'priya@agency.io');
     assert.equal(googleLogin.user.role, 'user');

@@ -13,7 +13,10 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
-  const [googleEnabled, setGoogleEnabled] = useState<boolean | null>(null);
+  const [googleInfo, setGoogleInfo] = useState<{
+    googleEnabled: boolean;
+    googleRedirectUri: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const nameId = useId();
@@ -22,8 +25,13 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
 
   useEffect(() => {
     fetchAuthProviders()
-      .then((p) => setGoogleEnabled(p.googleEnabled))
-      .catch(() => setGoogleEnabled(false));
+      .then((p) =>
+        setGoogleInfo({
+          googleEnabled: p.googleEnabled,
+          googleRedirectUri: p.googleRedirectUri,
+        })
+      )
+      .catch(() => setGoogleInfo({ googleEnabled: false, googleRedirectUri: '' }));
 
     const params = new URLSearchParams(window.location.search);
     const oauthErr = params.get('auth_error');
@@ -54,9 +62,12 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   };
 
   const handleGoogleLogin = () => {
-    if (googleEnabled === false) {
+    if (googleInfo && !googleInfo.googleEnabled) {
+      const uriHint = googleInfo.googleRedirectUri
+        ? ` Authorized redirect URI to register in Google Cloud Console: ${googleInfo.googleRedirectUri}`
+        : '';
       setError(
-        'Google Sign-In is not configured on this server yet. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your environment variables.'
+        `Google Sign-In needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET set in your environment variables.${uriHint}`
       );
       return;
     }
@@ -65,7 +76,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
 
   return (
     <div className="upload-grid">
-      <section className="card" aria-labelledby="auth-heading">
+      <section className="card card-elevated" aria-labelledby="auth-heading">
         <div
           style={{
             display: 'flex',
@@ -73,11 +84,11 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             alignItems: 'center',
             flexWrap: 'wrap',
             gap: '0.75rem',
-            marginBottom: '1rem',
+            marginBottom: '1.15rem',
           }}
         >
           <h2 id="auth-heading" style={{ margin: 0 }}>
-            {mode === 'login' ? 'Sign in to ContractLens AI' : 'Create your free account'}
+            {mode === 'login' ? 'Welcome back' : 'Create your free account'}
           </h2>
           <div className="mode-nav" role="group" aria-label="Authentication mode">
             <button
@@ -209,13 +220,14 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
         </form>
       </section>
 
-      <aside className="card" aria-labelledby="benefits-heading">
-        <h2 id="benefits-heading" style={{ marginTop: 0, fontSize: '1.1rem' }}>
+      <aside className="card card-feature" aria-labelledby="benefits-heading">
+        <span className="eyebrow-pill">Built for Freelancers, Startups &amp; Agencies</span>
+        <h2 id="benefits-heading" style={{ marginTop: '0.65rem', fontSize: '1.22rem' }}>
           Review contracts with confidence before you sign
         </h2>
-        <p style={{ marginTop: 0, color: 'var(--ink-secondary)', fontSize: '0.9rem' }}>
-          Sign in with your Google Account or email to start with{' '}
-          <strong>5 document review credits</strong>.
+        <p style={{ marginTop: 0, color: 'var(--ink-secondary)', fontSize: '0.92rem' }}>
+          Sign in with Google or email to get <strong>5 free contract review credits</strong>.
+          Upgrade anytime for Pro Credit Packs or Unlimited Agency reviews.
         </p>
 
         <ul className="sample-list">
@@ -225,8 +237,8 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
               <strong>Plain-English Clause &amp; Risk Breakdown</strong>
             </div>
             <p>
-              Upload PDF or DOCX contracts to spot Net-60 payment traps, auto-renewals, broad IP
-              assignments, and missing safeguards—with verified verbatim citations.
+              Spot Net-60 payment traps, auto-renewals, broad IP assignments, and missing
+              safeguards—with verified verbatim citations.
             </p>
           </li>
 
@@ -236,8 +248,8 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
               <strong>In-Memory Processing &amp; Content Validation</strong>
             </div>
             <p>
-              Uploaded documents are checked by file signature, processed in memory without disk
-              retention, and never replace qualified legal counsel.
+              Uploaded PDF/DOCX files are validated by content signature, processed in memory, and
+              never replace qualified legal advice.
             </p>
           </li>
 
@@ -248,7 +260,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             </div>
             <p>
               Export calendar reminders (<code>.ics</code>), compare v1 vs. v2 redlines, and copy
-              prioritized questions to discuss with your attorney.
+              prioritized questions for your lawyer.
             </p>
           </li>
         </ul>

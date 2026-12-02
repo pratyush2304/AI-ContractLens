@@ -26,10 +26,15 @@ import {
   type AuthenticatedRequest,
 } from './services/authStore.js';
 import {
+  completeSandboxOrder,
   consumeAnalysisCredit,
+  createSandboxCheckoutOrder,
   getBillingState,
   hasAnalysisCredit,
+  PAID_PLAN_CATALOG,
+  redeemPurchaseForUser,
   setExactBillingForUser,
+  type PaidPlanId,
 } from './services/billingStore.js';
 import { normalizeContractText, parseUploadedContract } from './services/documentParser.js';
 import { analyzeContract, getProviderStatus } from './services/llmAnalyzer.js';
@@ -63,18 +68,21 @@ function buildDedupKey(
     .digest('hex');
 }
 
-function resolveGoogleRedirectUri(req: Request): string {
-  if (process.env.GOOGLE_REDIRECT_URI) {
-    return process.env.GOOGLE_REDIRECT_URI;
-  }
+function getOriginBase(req: Request): string {
   const protoHeader = req.headers['x-forwarded-proto'];
   const proto =
     typeof protoHeader === 'string' && protoHeader.length > 0
       ? protoHeader.split(',')[0].trim()
       : req.protocol || 'http';
-  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3001';
-  const cleanHost = Array.isArray(host) ? host[0] : host;
-  return `${proto}://${cleanHost}/api/auth/google/callback`;
+  const rawHost = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3001';
+  const host = (Array.isArray(rawHost) ? rawHost[0] : rawHost).split(',')[0].trim();
+  return `${proto}://${host}`;
+}
+
+function resolveGoogleRedirectUri(req: Request): string {
+  const configured = process.env.GOOGLE_REDIRECT_URI?.trim();
+  if (configured) return configured;
+  return `${getOriginBase(req)}/api/auth/google/callback`;
 }
 
 async function runDeduplicatedAnalysis(params: {
@@ -160,9 +168,13 @@ export function createApp() {
 
   // --- Auth Endpoints ---
 
-  app.get('/api/auth/providers', (_req: Request, res: Response) => {
+  app.get('/api/auth/providers', (req: Request, res: Response) => {
+    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
     res.json({
-      googleEnabled: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
+      googleEnabled: Boolean(clientId && clientSecret),
+      googleRedirectUri: resolveGoogleRedirectUri(req),
+      stripeEnabled: Boolean(process.env.STRIPE_SECRET_KEY?.trim()),
     });
   });
 
@@ -202,19 +214,19 @@ export function createApp() {
   });
 
   app.get('/api/auth/google', (req: Request, res: Response) => {
-    const clientId = process.env.GOOGLE_CLIENT_ID;
-    const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
     if (!clientId || !clientSecret) {
       return res.redirect(
         '/?auth_error=' +
           encodeURIComponent(
-            'Google Sign-In is not configured yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in environment variables.'
+            `Google Sign-In is not configured on this server yet. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET and authorize redirect URI: ${resolveGoogleRedirectUri(req)}`
           )
       );
     }
 
-    const state = createOAuthStateToken();
     const redirectUri = resolveGoogleRedirectUri(req);
+    const state = createOAuthStateToken(redirectUri);
     const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
     res.setHeader(
       'Set-Cookie',
@@ -233,8 +245,8 @@ export function createApp() {
   });
 
   app.get('/api/auth/google/callback', async (req: Request, res: Response) => {
-    const clientId = process.env.GOOGLE_CLIENT_ID;
-    const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
     const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
@@ -247,13 +259,17 @@ export function createApp() {
     }
 
     const cookieState = getCookieValue(req, OAUTH_STATE_COOKIE);
-    if (!clientId || !clientSecret || !code || !verifyOAuthStateToken(state, cookieState)) {
+    const stateCheck = verifyOAuthStateToken(state, cookieState);
+    if (!clientId || !clientSecret || !code || !stateCheck.valid) {
       res.setHeader('Set-Cookie', clearOAuthState);
-      return res.redirect('/?auth_error=' + encodeURIComponent('Invalid or expired Google Sign-In state. Please try again.'));
+      return res.redirect(
+        '/?auth_error=' +
+          encodeURIComponent('Invalid or expired Google Sign-In state. Please try signing in again.')
+      );
     }
 
     try {
-      const redirectUri = resolveGoogleRedirectUri(req);
+      const redirectUri = stateCheck.redirectUri || resolveGoogleRedirectUri(req);
       const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -266,43 +282,77 @@ export function createApp() {
         }),
       });
 
+      const tokenBodyText = await tokenRes.text();
       if (!tokenRes.ok) {
-        throw new Error(`Google token exchange failed (${tokenRes.status})`);
+        let detail = '';
+        try {
+          const errJson = JSON.parse(tokenBodyText) as { error?: string; error_description?: string };
+          detail = errJson.error_description || errJson.error || '';
+        } catch {
+          detail = tokenBodyText.slice(0, 120);
+        }
+        throw new Error(
+          `Google token exchange failed (${tokenRes.status})${detail ? `: ${detail}` : ''}. Redirect URI used: ${redirectUri}`
+        );
       }
 
-      const tokenJson = (await tokenRes.json()) as { id_token?: string };
-      if (!tokenJson.id_token) {
-        throw new Error('Google did not return an ID token.');
-      }
-
-      const verifyRes = await fetch(
-        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(tokenJson.id_token)}`
-      );
-      if (!verifyRes.ok) {
-        throw new Error('Unable to verify Google ID token.');
-      }
-
-      const profile = (await verifyRes.json()) as {
-        aud?: string;
-        email?: string;
-        email_verified?: string | boolean;
-        name?: string;
+      const tokenJson = JSON.parse(tokenBodyText) as {
+        id_token?: string;
+        access_token?: string;
       };
 
-      if (profile.aud !== clientId) {
-        throw new Error('Google token audience mismatch.');
+      let email = '';
+      let name = '';
+      let emailVerified = false;
+
+      if (tokenJson.id_token) {
+        const verifyRes = await fetch(
+          `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(tokenJson.id_token)}`
+        );
+        if (verifyRes.ok) {
+          const profile = (await verifyRes.json()) as {
+            aud?: string;
+            email?: string;
+            email_verified?: string | boolean;
+            name?: string;
+          };
+          if (profile.aud !== clientId) {
+            throw new Error('Google token audience mismatch.');
+          }
+          email = profile.email || '';
+          name = profile.name || '';
+          emailVerified = profile.email_verified === true || profile.email_verified === 'true';
+        }
       }
-      if (!profile.email || (profile.email_verified !== true && profile.email_verified !== 'true')) {
+
+      if (!email && tokenJson.access_token) {
+        const userinfoRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+          headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+        });
+        if (userinfoRes.ok) {
+          const info = (await userinfoRes.json()) as {
+            email?: string;
+            email_verified?: boolean;
+            name?: string;
+          };
+          email = info.email || '';
+          name = info.name || '';
+          emailVerified = Boolean(info.email_verified);
+        }
+      }
+
+      if (!email || !emailVerified) {
         throw new Error('Google account email is missing or unverified.');
       }
 
-      const { token } = authenticateGoogleUser(profile.name || profile.email, profile.email);
+      const { token } = authenticateGoogleUser(name || email, email);
       const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
       res.setHeader('Set-Cookie', [
         clearOAuthState,
         `cl_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 86400}${isHttps ? '; Secure' : ''}`,
       ]);
-      return res.redirect('/');
+      // Pass token in URL hash fragment so frontend stays signed in even if strict cookie policies block cross-site redirects
+      return res.redirect(`/#cl_token=${encodeURIComponent(token)}`);
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Google Sign-In failed.';
       res.setHeader('Set-Cookie', clearOAuthState);
@@ -373,11 +423,145 @@ export function createApp() {
     res.json({ samples: SAMPLE_CONTRACTS });
   });
 
-  // --- Protected User Endpoints ---
+  // --- Billing & Purchase Checkout (Paid Credit Tiers) ---
 
   app.get('/api/billing', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     res.json(getBillingState(req.user!.email, req.user!.role === 'admin'));
   });
+
+  app.post('/api/billing/checkout/create', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { planId } = req.body as { planId?: string };
+      if (planId !== 'pro-monthly' && planId !== 'agency-monthly') {
+        return res.status(400).json({ error: 'Select one of the two paid credit tiers (Pro or Agency).' });
+      }
+
+      const typedPlan: PaidPlanId = planId;
+      const catalog = PAID_PLAN_CATALOG[typedPlan];
+      const stripeKey = process.env.STRIPE_SECRET_KEY?.trim();
+
+      if (stripeKey) {
+        const origin = getOriginBase(req);
+        const body = new URLSearchParams({
+          mode: 'payment',
+          'payment_method_types[0]': 'card',
+          'line_items[0][price_data][currency]': 'usd',
+          'line_items[0][price_data][product_data][name]': `ContractLens AI — ${catalog.name}`,
+          'line_items[0][price_data][product_data][description]': catalog.creditsLabel,
+          'line_items[0][price_data][unit_amount]': String(catalog.amountUsd * 100),
+          'line_items[0][quantity]': '1',
+          customer_email: req.user!.email,
+          'metadata[planId]': typedPlan,
+          'metadata[userEmail]': req.user!.email,
+          success_url: `${origin}/?checkout_session={CHECKOUT_SESSION_ID}`,
+          cancel_url: `${origin}/?checkout_cancelled=1`,
+        });
+
+        const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${stripeKey}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body,
+        });
+
+        if (!stripeRes.ok) {
+          throw new Error(`Stripe checkout creation failed (${stripeRes.status}).`);
+        }
+
+        const session = (await stripeRes.json()) as { id: string; url: string };
+        return res.json({
+          mode: 'stripe',
+          planId: typedPlan,
+          planName: catalog.name,
+          amountUsd: catalog.amountUsd,
+          creditsLabel: catalog.creditsLabel,
+          checkoutUrl: session.url,
+        });
+      }
+
+      const order = createSandboxCheckoutOrder(req.user!.email, typedPlan);
+      return res.json(order);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to start checkout.';
+      return res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/billing/checkout/confirm', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { orderToken, stripeSessionId, cardLast4 } = req.body as {
+        orderToken?: string;
+        stripeSessionId?: string;
+        cardLast4?: string;
+      };
+
+      if (stripeSessionId) {
+        const stripeKey = process.env.STRIPE_SECRET_KEY?.trim();
+        if (!stripeKey) {
+          return res.status(400).json({ error: 'Stripe is not configured on this server.' });
+        }
+
+        const verifyRes = await fetch(
+          `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(stripeSessionId)}`,
+          {
+            headers: { Authorization: `Bearer ${stripeKey}` },
+          }
+        );
+        if (!verifyRes.ok) {
+          throw new Error('Could not verify Stripe payment session.');
+        }
+
+        const session = (await verifyRes.json()) as {
+          id: string;
+          payment_status?: string;
+          metadata?: { planId?: string; userEmail?: string };
+        };
+
+        if (session.payment_status !== 'paid') {
+          return res.status(402).json({ error: 'Payment has not completed yet.' });
+        }
+        const metaPlan = session.metadata?.planId;
+        if (metaPlan !== 'pro-monthly' && metaPlan !== 'agency-monthly') {
+          throw new Error('Purchased session is missing a valid plan.');
+        }
+        if (
+          session.metadata?.userEmail &&
+          session.metadata.userEmail.toLowerCase() !== req.user!.email.toLowerCase()
+        ) {
+          return res.status(403).json({ error: 'Payment session belongs to a different account.' });
+        }
+
+        const billing = redeemPurchaseForUser(req.user!.email, metaPlan, `stripe_${session.id}`);
+        recordAudit({
+          userEmail: req.user!.email,
+          userRole: req.user!.role,
+          action: 'PURCHASE_PLAN',
+          detail: `Purchased ${PAID_PLAN_CATALOG[metaPlan].name} via Stripe`,
+        });
+        return res.json({ billing, planId: metaPlan });
+      }
+
+      if (!orderToken) {
+        return res.status(400).json({ error: 'Missing orderToken or stripeSessionId.' });
+      }
+
+      const result = completeSandboxOrder(req.user!.email, orderToken);
+      recordAudit({
+        userEmail: req.user!.email,
+        userRole: req.user!.role,
+        action: 'PURCHASE_PLAN',
+        detail: `Purchased ${PAID_PLAN_CATALOG[result.planId].name} (card •••• ${cardLast4 || '4242'})`,
+      });
+      return res.json({ billing: result.billing, planId: result.planId });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to confirm purchase.';
+      return res.status(400).json({ error: message });
+    }
+  });
+
+  // --- Protected Analysis Endpoints ---
 
   app.post(
     '/api/analyze/upload',
@@ -396,7 +580,7 @@ export function createApp() {
         if (!creditCheck.allowed) {
           return res.status(402).json({
             error:
-              'No document credits remaining. Please contact an administrator to add credits.',
+              'No document credits remaining. Purchase the Pro Credit Pack or Agency Unlimited plan to continue.',
             billing: creditCheck.billing,
           });
         }
@@ -484,7 +668,7 @@ export function createApp() {
       if (!creditCheck.allowed) {
         return res.status(402).json({
           error:
-            'No document credits remaining. Please contact an administrator to add credits.',
+            'No document credits remaining. Purchase the Pro Credit Pack or Agency Unlimited plan to continue.',
           billing: creditCheck.billing,
         });
       }

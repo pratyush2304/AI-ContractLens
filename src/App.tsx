@@ -9,6 +9,7 @@ import {
   Settings2,
   Shield,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import type {
@@ -21,15 +22,19 @@ import type {
 import {
   analyzeTextOrSample,
   analyzeUploadedFile,
+  confirmCheckoutPurchase,
+  fetchAuthProviders,
   fetchBillingState,
   fetchCurrentUser,
   fetchProviderStatus,
   fetchSamples,
   logoutUser,
+  setStoredToken,
   type AnalyzerCredentials,
 } from './api/client';
 import { AnalysisDashboard } from './components/AnalysisDashboard';
 import { AuthScreen } from './components/AuthScreen';
+import { CheckoutModal } from './components/CheckoutModal';
 import { ProviderModal } from './components/ProviderModal';
 import { UploadWorkspace } from './components/UploadWorkspace';
 
@@ -49,6 +54,7 @@ export function App() {
   const [view, setView] = useState<AppView>('analyze');
   const [samples, setSamples] = useState<SampleContract[]>([]);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
+  const [stripeEnabled, setStripeEnabled] = useState(false);
   const [billing, setBilling] = useState<BillingState>({
     planId: 'pay-per-doc',
     creditsRemaining: 5,
@@ -66,21 +72,59 @@ export function App() {
   const [compareSeed, setCompareSeed] = useState<{ text: string; name: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [lastRetryAction, setLastRetryAction] = useState<(() => Promise<void>) | null>(null);
 
   const [providerOpen, setProviderOpen] = useState(false);
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
 
   useEffect(() => {
     void (async () => {
       try {
-        const [{ user: me }] = await Promise.all([
+        // Capture OAuth token returned in URL hash after Google callback
+        if (window.location.hash.includes('cl_token=')) {
+          const hashParams = new URLSearchParams(window.location.hash.slice(1));
+          const oauthToken = hashParams.get('cl_token');
+          if (oauthToken) {
+            setStoredToken(oauthToken);
+          }
+          window.history.replaceState({}, '', window.location.pathname + window.location.search);
+        }
+
+        const [{ user: me }, authProviders] = await Promise.all([
           fetchCurrentUser(),
+          fetchAuthProviders().catch(() => ({
+            googleEnabled: false,
+            googleRedirectUri: '',
+            stripeEnabled: false,
+          })),
           fetchSamples().then(setSamples).catch(() => undefined),
           fetchProviderStatus().then(setProviderStatus).catch(() => undefined),
         ]);
+        setStripeEnabled(authProviders.stripeEnabled);
+
         if (me) {
           setUser(me);
-          fetchBillingState().then(setBilling).catch(() => undefined);
+          const nextBilling = await fetchBillingState().catch(() => null);
+          if (nextBilling) setBilling(nextBilling);
+
+          // Confirm live Stripe checkout redirect if present
+          const searchParams = new URLSearchParams(window.location.search);
+          const checkoutSession = searchParams.get('checkout_session');
+          if (checkoutSession) {
+            searchParams.delete('checkout_session');
+            const cleanUrl =
+              window.location.pathname +
+              (searchParams.toString() ? `?${searchParams.toString()}` : '');
+            window.history.replaceState({}, '', cleanUrl);
+            try {
+              const confirmed = await confirmCheckoutPurchase({ stripeSessionId: checkoutSession });
+              setBilling(confirmed.billing);
+              setNotice('Purchase confirmed! Your upgraded credit tier is now active.');
+            } catch (err) {
+              setError(err instanceof Error ? err.message : 'Unable to confirm payment.');
+            }
+          }
         }
       } catch {
         // Stay unauthenticated on check failure
@@ -94,6 +138,7 @@ export function App() {
     setUser(signedInUser);
     setBilling(nextBilling);
     setError(null);
+    setNotice(null);
     setLastRetryAction(null);
     setView(signedInUser.role === 'admin' ? 'admin' : 'analyze');
   };
@@ -104,6 +149,7 @@ export function App() {
     setAnalysis(null);
     setCompareSeed(null);
     setError(null);
+    setNotice(null);
     setLastRetryAction(null);
     setView('analyze');
   };
@@ -111,6 +157,7 @@ export function App() {
   const runActionWithRetry = async (fn: () => Promise<void>) => {
     setLoading(true);
     setError(null);
+    setNotice(null);
     setLastRetryAction(() => fn);
     try {
       await fn();
@@ -156,7 +203,9 @@ export function App() {
         <div className="disclaimer-strip-inner">
           <ShieldCheck size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
           <span>
-            <strong>Document-Assistance Tool Only:</strong> ContractLens AI translates contract language into plain-English risk summaries and lawyer prep questions. It does not provide legal advice.
+            <strong>Document-Assistance Tool Only:</strong> ContractLens AI translates contract
+            language into plain-English risk summaries and lawyer prep questions. It does not
+            provide legal advice.
           </span>
         </div>
       </div>
@@ -224,9 +273,20 @@ export function App() {
                   <span>
                     {billing.planId === 'agency-monthly' || user.role === 'admin'
                       ? 'Unlimited Reviews'
-                      : `${billing.creditsRemaining} Credits left`}
+                      : `${billing.creditsRemaining} Credits`}
                   </span>
                 </span>
+
+                {user.role !== 'admin' && billing.planId !== 'agency-monthly' && (
+                  <button
+                    type="button"
+                    className="pill-btn pill-btn-primary"
+                    onClick={() => setCheckoutOpen(true)}
+                  >
+                    <Sparkles size={15} aria-hidden="true" />
+                    <span>Buy Credits</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -236,7 +296,7 @@ export function App() {
                 >
                   <LogOut size={15} aria-hidden="true" />
                   <span>
-                    Sign out ({user.name} · {user.role})
+                    {user.name} · Sign out
                   </span>
                 </button>
               </div>
@@ -254,6 +314,13 @@ export function App() {
             review with your lawyer.
           </p>
         </div>
+
+        {notice && (
+          <div className="privacy-notice" role="status" style={{ background: 'var(--std-bg)', borderColor: 'var(--std-border)', color: 'var(--std-ink)' }}>
+            <ShieldCheck size={18} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span>{notice}</span>
+          </div>
+        )}
 
         {error && (
           <div className="alert-error" role="alert">
@@ -343,7 +410,8 @@ export function App() {
 
       <footer className="app-footer">
         <span>
-          ContractLens AI · Document-assistance software for freelancers, startups, agencies &amp; SMBs
+          ContractLens AI · Document-assistance software for freelancers, startups, agencies &amp;
+          SMBs
         </span>
         <span>Not a law firm · Always confirm material legal decisions with qualified counsel</span>
       </footer>
@@ -354,6 +422,17 @@ export function App() {
         credentials={credentials}
         onChange={setCredentials}
         onClose={() => setProviderOpen(false)}
+      />
+
+      <CheckoutModal
+        open={checkoutOpen}
+        billing={billing}
+        stripeEnabled={stripeEnabled}
+        onClose={() => setCheckoutOpen(false)}
+        onPurchased={(nextBilling) => {
+          setBilling(nextBilling);
+          setError(null);
+        }}
       />
     </>
   );
