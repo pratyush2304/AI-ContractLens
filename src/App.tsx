@@ -29,7 +29,6 @@ import {
   fetchProviderStatus,
   fetchSamples,
   logoutUser,
-  setStoredToken,
   type AnalyzerCredentials,
 } from './api/client';
 import { AnalysisDashboard } from './components/AnalysisDashboard';
@@ -81,23 +80,9 @@ export function App() {
   useEffect(() => {
     void (async () => {
       try {
-        // Capture OAuth token returned in URL hash after Google callback
-        if (window.location.hash.includes('cl_token=')) {
-          const hashParams = new URLSearchParams(window.location.hash.slice(1));
-          const oauthToken = hashParams.get('cl_token');
-          if (oauthToken) {
-            setStoredToken(oauthToken);
-          }
-          window.history.replaceState({}, '', window.location.pathname + window.location.search);
-        }
-
         const [{ user: me }, authProviders] = await Promise.all([
           fetchCurrentUser(),
-          fetchAuthProviders().catch(() => ({
-            googleEnabled: false,
-            googleRedirectUri: '',
-            stripeEnabled: false,
-          })),
+          fetchAuthProviders().catch(() => ({ stripeEnabled: false })),
           fetchSamples().then(setSamples).catch(() => undefined),
           fetchProviderStatus().then(setProviderStatus).catch(() => undefined),
         ]);
@@ -108,7 +93,6 @@ export function App() {
           const nextBilling = await fetchBillingState().catch(() => null);
           if (nextBilling) setBilling(nextBilling);
 
-          // Confirm live Stripe checkout redirect if present
           const searchParams = new URLSearchParams(window.location.search);
           const checkoutSession = searchParams.get('checkout_session');
           if (checkoutSession) {
@@ -201,11 +185,10 @@ export function App() {
 
       <div className="disclaimer-strip" role="note" aria-label="Document assistance notice">
         <div className="disclaimer-strip-inner">
-          <ShieldCheck size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
+          <ShieldCheck size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
           <span>
-            <strong>Document-Assistance Tool Only:</strong> ContractLens AI translates contract
-            language into plain-English risk summaries and lawyer prep questions. It does not
-            provide legal advice.
+            <strong>Document-Assistance Tool:</strong> Plain-English risk summaries and lawyer prep
+            questions — not legal advice.
           </span>
         </div>
       </div>
@@ -214,11 +197,11 @@ export function App() {
         <div className="app-header-inner">
           <div className="brand">
             <div className="brand-mark" aria-hidden="true">
-              <Scale size={20} />
+              <Scale size={19} />
             </div>
             <div>
               <p className="brand-title">ContractLens AI</p>
-              <p className="brand-subtitle">Plain-English Contract Risk Analyzer</p>
+              <p className="brand-subtitle">Contract Risk Analyzer</p>
             </div>
           </div>
 
@@ -230,16 +213,16 @@ export function App() {
                   aria-pressed={view === 'analyze'}
                   onClick={() => setView('analyze')}
                 >
-                  <FileSearch size={16} aria-hidden="true" />
-                  Analyze Contract
+                  <FileSearch size={15} aria-hidden="true" />
+                  Analyze
                 </button>
                 <button
                   type="button"
                   aria-pressed={view === 'compare'}
                   onClick={() => setView('compare')}
                 >
-                  <GitCompare size={16} aria-hidden="true" />
-                  Compare Versions
+                  <GitCompare size={15} aria-hidden="true" />
+                  Compare
                 </button>
                 {user.role === 'admin' && (
                   <button
@@ -247,32 +230,18 @@ export function App() {
                     aria-pressed={view === 'admin'}
                     onClick={() => setView('admin')}
                   >
-                    <Shield size={16} aria-hidden="true" />
-                    Admin Console
+                    <Shield size={15} aria-hidden="true" />
+                    Admin
                   </button>
                 )}
               </nav>
 
               <div className="header-actions">
-                <button
-                  type="button"
-                  className="pill-btn"
-                  onClick={() => setProviderOpen(true)}
-                >
-                  <Settings2 size={15} aria-hidden="true" />
-                  <span>
-                    Engine:{' '}
-                    {credentials.provider === 'auto'
-                      ? providerStatus?.activeDefault ?? 'Demo'
-                      : credentials.provider}
-                  </span>
-                </button>
-
                 <span className="status-pill" aria-label="Remaining document credits">
-                  <CreditCard size={15} aria-hidden="true" />
+                  <CreditCard size={14} aria-hidden="true" />
                   <span>
                     {billing.planId === 'agency-monthly' || user.role === 'admin'
-                      ? 'Unlimited Reviews'
+                      ? 'Unlimited'
                       : `${billing.creditsRemaining} Credits`}
                   </span>
                 </span>
@@ -283,10 +252,28 @@ export function App() {
                     className="pill-btn pill-btn-primary"
                     onClick={() => setCheckoutOpen(true)}
                   >
-                    <Sparkles size={15} aria-hidden="true" />
-                    <span>Buy Credits</span>
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Upgrade</span>
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => setProviderOpen(true)}
+                  aria-label="Analyzer engine settings"
+                >
+                  <Settings2 size={14} aria-hidden="true" />
+                  <span>
+                    {credentials.provider === 'auto'
+                      ? providerStatus?.activeDefault === 'heuristic-demo' || !providerStatus
+                        ? 'Local AI'
+                        : providerStatus.activeDefault
+                      : credentials.provider === 'heuristic-demo'
+                      ? 'Local AI'
+                      : credentials.provider}
+                  </span>
+                </button>
 
                 <button
                   type="button"
@@ -294,10 +281,8 @@ export function App() {
                   onClick={handleLogout}
                   aria-label={`Sign out (${user.name}, ${user.email})`}
                 >
-                  <LogOut size={15} aria-hidden="true" />
-                  <span>
-                    {user.name} · Sign out
-                  </span>
+                  <LogOut size={14} aria-hidden="true" />
+                  <span>Sign out</span>
                 </button>
               </div>
             </>
@@ -306,17 +291,24 @@ export function App() {
       </header>
 
       <main id="main-content" className="app-main" tabIndex={-1}>
-        <div className="page-hero">
-          <h1>Understand every clause, deadline, and hidden risk before you sign</h1>
+        <div className={user ? 'page-hero' : 'page-hero page-hero-centered'}>
+          <h1>Understand every clause before you sign</h1>
           <p>
-            Built for freelancers, startups, agencies, and small businesses. Upload a PDF or DOCX
-            contract to uncover payment traps, auto-renewals, broad IP assignments, and questions to
-            review with your lawyer.
+            Upload a PDF or DOCX contract to spot payment traps, auto-renewals, broad IP terms,
+            missing safeguards, and lawyer prep questions.
           </p>
         </div>
 
         {notice && (
-          <div className="privacy-notice" role="status" style={{ background: 'var(--std-bg)', borderColor: 'var(--std-border)', color: 'var(--std-ink)' }}>
+          <div
+            className="privacy-notice"
+            role="status"
+            style={{
+              background: 'var(--std-bg)',
+              borderColor: 'var(--std-border)',
+              color: 'var(--std-ink)',
+            }}
+          >
             <ShieldCheck size={18} aria-hidden="true" style={{ flexShrink: 0 }} />
             <span>{notice}</span>
           </div>
@@ -342,11 +334,13 @@ export function App() {
         )}
 
         {authChecking ? (
-          <div className="card" role="status" aria-live="polite">
-            <p style={{ margin: '0 0 0.75rem', fontWeight: 600 }}>Checking session…</p>
-            <div className="skeleton-stack" aria-hidden="true">
-              <div className="skeleton-line skeleton-w-60" />
-              <div className="skeleton-line skeleton-w-100" />
+          <div className="auth-shell">
+            <div className="card auth-card" role="status" aria-live="polite">
+              <p style={{ margin: '0 0 0.75rem', fontWeight: 600 }}>Checking session…</p>
+              <div className="skeleton-stack" aria-hidden="true">
+                <div className="skeleton-line skeleton-w-60" />
+                <div className="skeleton-line skeleton-w-100" />
+              </div>
             </div>
           </div>
         ) : !user ? (
@@ -355,7 +349,7 @@ export function App() {
           <Suspense
             fallback={
               <div className="card" role="status" aria-live="polite">
-                <p style={{ margin: '0 0 0.75rem', fontWeight: 600 }}>Loading workspace view…</p>
+                <p style={{ margin: '0 0 0.75rem', fontWeight: 600 }}>Loading workspace…</p>
                 <div className="skeleton-stack" aria-hidden="true">
                   <div className="skeleton-line skeleton-w-75" />
                   <div className="skeleton-line skeleton-w-100" />
@@ -409,11 +403,8 @@ export function App() {
       </main>
 
       <footer className="app-footer">
-        <span>
-          ContractLens AI · Document-assistance software for freelancers, startups, agencies &amp;
-          SMBs
-        </span>
-        <span>Not a law firm · Always confirm material legal decisions with qualified counsel</span>
+        <span>ContractLens AI · For freelancers, startups, agencies &amp; small businesses</span>
+        <span>Not a law firm · Confirm material legal decisions with qualified counsel</span>
       </footer>
 
       <ProviderModal

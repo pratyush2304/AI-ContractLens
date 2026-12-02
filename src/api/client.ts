@@ -91,8 +91,6 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
 // --- Auth APIs ---
 
 export async function fetchAuthProviders(): Promise<{
-  googleEnabled: boolean;
-  googleRedirectUri: string;
   stripeEnabled: boolean;
 }> {
   const res = await fetch('/api/auth/providers', {
@@ -100,8 +98,6 @@ export async function fetchAuthProviders(): Promise<{
     headers: buildAuthHeaders(),
   });
   return parseJsonOrThrow<{
-    googleEnabled: boolean;
-    googleRedirectUri: string;
     stripeEnabled: boolean;
   }>(res);
 }
@@ -111,7 +107,11 @@ export async function fetchCurrentUser(): Promise<{ user: AuthUser | null }> {
     credentials: 'include',
     headers: buildAuthHeaders(),
   });
-  return parseJsonOrThrow<{ user: AuthUser | null }>(res);
+  const data = await parseJsonOrThrow<{ user: AuthUser | null }>(res);
+  if (!data.user) {
+    setStoredToken(null);
+  }
+  return data;
 }
 
 export async function loginUser(payload: {

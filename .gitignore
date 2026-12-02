@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-server/
 build/
+.data/
 .env
 .env.*
 !.env.example

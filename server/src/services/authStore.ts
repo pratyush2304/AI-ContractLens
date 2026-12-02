@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
-import type { Request, Response, NextFunction } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import type { AuditLogEntry, AuthUser, BillingPlanId, UserRole } from '../../../shared/types.js';
+import { loadStoreSnapshot, saveStoreSnapshot } from './persistence.js';
 
 interface StoredUser {
   id: string;
@@ -21,6 +22,13 @@ interface TokenPayload {
   exp: number;
 }
 
+interface PersistedAuthData {
+  users: StoredUser[];
+  auditLogs: AuditLogEntry[];
+  totalAnalysesCount: number;
+  highRiskCount: number;
+}
+
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
 }
@@ -30,8 +38,8 @@ const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function getAuthSecret(): string {
   return (
-    process.env.AUTH_SECRET ||
-    process.env.ADMIN_PASSWORD ||
+    process.env.AUTH_SECRET?.trim() ||
+    process.env.ADMIN_PASSWORD?.trim() ||
     'contractlens-dev-signing-secret-2026'
   );
 }
@@ -92,43 +100,80 @@ const usersByEmail = new Map<string, StoredUser>();
 const auditLogs: AuditLogEntry[] = [];
 let totalAnalysesCount = 0;
 let highRiskCount = 0;
+let initialized = false;
+let disablePersistence = false;
+
+function persistAuthState(): void {
+  if (disablePersistence) return;
+  saveStoreSnapshot({
+    users: Array.from(usersByEmail.values()),
+    auditLogs: auditLogs.slice(0, 50),
+    totalAnalysesCount,
+    highRiskCount,
+  } satisfies PersistedAuthData);
+}
 
 function seedDefaultUsers(): void {
-  if (usersByEmail.size > 0) return;
+  if (initialized) return;
+  initialized = true;
 
-  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@contractlens.ai').toLowerCase().trim();
-  const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@2026';
-  if (process.env.NODE_ENV === 'production' && !process.env.ADMIN_PASSWORD) {
+  if (!disablePersistence) {
+    const snapshot = loadStoreSnapshot<PersistedAuthData>();
+    if (snapshot && Array.isArray(snapshot.users)) {
+      for (const u of snapshot.users) {
+        if (u?.email) usersByEmail.set(u.email.toLowerCase().trim(), u);
+      }
+      if (Array.isArray(snapshot.auditLogs)) {
+        auditLogs.push(...snapshot.auditLogs.slice(0, 50));
+      }
+      if (typeof snapshot.totalAnalysesCount === 'number') {
+        totalAnalysesCount = snapshot.totalAnalysesCount;
+      }
+      if (typeof snapshot.highRiskCount === 'number') {
+        highRiskCount = snapshot.highRiskCount;
+      }
+    }
+  }
+
+  const adminEmail = (process.env.ADMIN_EMAIL?.trim() || 'admin@contractlens.ai').toLowerCase();
+  const adminPassword = process.env.ADMIN_PASSWORD?.trim() || 'Admin@2026';
+  if (process.env.NODE_ENV === 'production' && !process.env.ADMIN_PASSWORD?.trim()) {
     console.warn(
       '[ContractLens AI] Security warning: Set ADMIN_EMAIL, ADMIN_PASSWORD, and AUTH_SECRET in production environment variables.'
     );
   }
+
+  // Always keep admin account synced with current environment credentials
+  const existingAdmin = usersByEmail.get(adminEmail);
   usersByEmail.set(adminEmail, {
-    id: 'usr-admin-1',
-    name: 'ContractLens Admin',
+    id: existingAdmin?.id || 'usr-admin-1',
+    name: existingAdmin?.name || 'ContractLens Admin',
     email: adminEmail,
     passwordHash: hashPassword(adminPassword),
     role: 'admin',
     planId: 'agency-monthly',
     creditsRemaining: 999,
-    createdAt: new Date().toISOString(),
+    createdAt: existingAdmin?.createdAt || new Date().toISOString(),
   });
 
-  // Only seed a demo user in non-production environments or when explicitly configured
-  if (process.env.NODE_ENV !== 'production' || process.env.DEMO_USER_PASSWORD) {
-    const demoEmail = (process.env.DEMO_USER_EMAIL || 'demo@contractlens.ai').toLowerCase().trim();
-    const demoPassword = process.env.DEMO_USER_PASSWORD || 'Demo@2026';
-    usersByEmail.set(demoEmail, {
-      id: 'usr-demo-1',
-      name: 'Alex Freelancer',
-      email: demoEmail,
-      passwordHash: hashPassword(demoPassword),
-      role: 'user',
-      planId: 'pay-per-doc',
-      creditsRemaining: 5,
-      createdAt: new Date().toISOString(),
-    });
+  if (process.env.NODE_ENV !== 'production' || process.env.DEMO_USER_PASSWORD?.trim()) {
+    const demoEmail = (process.env.DEMO_USER_EMAIL?.trim() || 'demo@contractlens.ai').toLowerCase();
+    const demoPassword = process.env.DEMO_USER_PASSWORD?.trim() || 'Demo@2026';
+    if (!usersByEmail.has(demoEmail)) {
+      usersByEmail.set(demoEmail, {
+        id: 'usr-demo-1',
+        name: 'Alex Freelancer',
+        email: demoEmail,
+        passwordHash: hashPassword(demoPassword),
+        role: 'user',
+        planId: 'pay-per-doc',
+        creditsRemaining: 5,
+        createdAt: new Date().toISOString(),
+      });
+    }
   }
+
+  persistAuthState();
 }
 
 function toPublicUser(u: StoredUser): AuthUser {
@@ -147,6 +192,7 @@ export function recordAudit(
   entry: Omit<AuditLogEntry, 'id' | 'timestamp'>,
   isAnalysis = false
 ): void {
+  seedDefaultUsers();
   if (isAnalysis) {
     totalAnalysesCount += 1;
     if (entry.riskLevel === 'High') highRiskCount += 1;
@@ -159,6 +205,7 @@ export function recordAudit(
   if (auditLogs.length > 50) {
     auditLogs.length = 50;
   }
+  persistAuthState();
 }
 
 export function registerNewUser(
@@ -219,8 +266,11 @@ export function authenticateUser(
 ): { user: AuthUser; token: string } {
   seedDefaultUsers();
   const cleanEmail = email.toLowerCase().trim();
-  const stored = usersByEmail.get(cleanEmail);
+  if (!cleanEmail || !password) {
+    throw new Error('Please enter both your email address and password.');
+  }
 
+  const stored = usersByEmail.get(cleanEmail);
   if (!stored || !verifyPassword(password, stored.passwordHash)) {
     throw new Error('Invalid email or password.');
   }
@@ -243,96 +293,22 @@ export function authenticateUser(
   return { user: toPublicUser(stored), token };
 }
 
-export function authenticateGoogleUser(
-  name: string,
-  email: string
-): { user: AuthUser; token: string } {
+export function changeUserPassword(
+  email: string,
+  currentPassword: string,
+  newPassword: string
+): void {
   seedDefaultUsers();
   const cleanEmail = email.toLowerCase().trim();
-  const cleanName = name.trim() || cleanEmail.split('@')[0] || 'Google User';
-
-  let stored = usersByEmail.get(cleanEmail);
-  if (!stored) {
-    stored = {
-      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
-      name: cleanName,
-      email: cleanEmail,
-      passwordHash: '',
-      role: 'user',
-      planId: 'pay-per-doc',
-      creditsRemaining: 5,
-      createdAt: new Date().toISOString(),
-    };
-    usersByEmail.set(cleanEmail, stored);
+  const stored = usersByEmail.get(cleanEmail);
+  if (!stored || !verifyPassword(currentPassword, stored.passwordHash)) {
+    throw new Error('Current password is incorrect.');
   }
-
-  const token = signToken({
-    sub: stored.id,
-    email: stored.email,
-    name: stored.name,
-    role: stored.role,
-    exp: Date.now() + TOKEN_TTL_MS,
-  });
-
-  recordAudit({
-    userEmail: stored.email,
-    userRole: stored.role,
-    action: 'LOGIN',
-    detail: `Signed in via Google (${stored.role})`,
-  });
-
-  return { user: toPublicUser(stored), token };
-}
-
-export function createOAuthStateToken(redirectUri = ''): string {
-  const nonce = crypto.randomBytes(16).toString('base64url');
-  const exp = Date.now() + 10 * 60 * 1000;
-  const payload = Buffer.from(JSON.stringify({ nonce, exp, redirectUri }), 'utf8').toString(
-    'base64url'
-  );
-  const sig = crypto
-    .createHmac('sha256', getAuthSecret())
-    .update(payload)
-    .digest('base64url');
-  return `${payload}.${sig}`;
-}
-
-export function verifyOAuthStateToken(
-  state: string,
-  cookieState: string | null
-): { valid: boolean; redirectUri?: string } {
-  if (!state) return { valid: false };
-  // When cookieState is present, enforce double-submit match; if stripped across proxies/Safari, still verify HMAC & exp
-  if (cookieState) {
-    const sBuf = Buffer.from(state);
-    const cBuf = Buffer.from(cookieState);
-    if (sBuf.length !== cBuf.length || !crypto.timingSafeEqual(sBuf, cBuf)) {
-      return { valid: false };
-    }
+  if (newPassword.length < 6) {
+    throw new Error('New password must be at least 6 characters long.');
   }
-  const [payload, sig] = state.split('.');
-  if (!payload || !sig) return { valid: false };
-  const expectedSig = crypto
-    .createHmac('sha256', getAuthSecret())
-    .update(payload)
-    .digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return { valid: false };
-  }
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      exp?: number;
-      redirectUri?: string;
-    };
-    if (typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
-      return { valid: false };
-    }
-    return { valid: true, redirectUri: parsed.redirectUri };
-  } catch {
-    return { valid: false };
-  }
+  stored.passwordHash = hashPassword(newPassword);
+  persistAuthState();
 }
 
 export function signGenericPayload(data: Record<string, unknown>): string {
@@ -376,8 +352,8 @@ export function getCookieValue(req: Request, name: string): string | null {
 }
 
 export function setSessionCookie(res: Response, req: Request, token: string): void {
-  const isHttps =
-    req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';
+  const protoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const isHttps = req.secure || protoHeader === 'https';
   const parts = [
     `${COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
@@ -385,7 +361,7 @@ export function setSessionCookie(res: Response, req: Request, token: string): vo
     'SameSite=Lax',
     `Max-Age=${Math.floor(TOKEN_TTL_MS / 1000)}`,
   ];
-  if (isHttps && req.headers['x-forwarded-proto'] === 'https') {
+  if (isHttps) {
     parts.push('Secure');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
@@ -400,15 +376,7 @@ function extractToken(req: Request): string | null {
   if (authHeader && authHeader.startsWith('Bearer ')) {
     return authHeader.slice(7).trim();
   }
-  const cookieHeader = req.headers.cookie;
-  if (!cookieHeader) return null;
-  for (const chunk of cookieHeader.split(';')) {
-    const [k, ...rest] = chunk.trim().split('=');
-    if (k === COOKIE_NAME) {
-      return decodeURIComponent(rest.join('='));
-    }
-  }
-  return null;
+  return getCookieValue(req, COOKIE_NAME);
 }
 
 export function attachUser(req: AuthenticatedRequest, _res: Response, next: NextFunction): void {
@@ -481,6 +449,7 @@ export function updateUserCreditsByAdmin(
   if (updates.planId && ['pay-per-doc', 'pro-monthly', 'agency-monthly'].includes(updates.planId)) {
     target.planId = updates.planId;
   }
+  persistAuthState();
   return toPublicUser(target);
 }
 
@@ -489,10 +458,12 @@ export function syncUserBillingRecord(
   planId: BillingPlanId,
   creditsRemaining: number
 ): void {
+  seedDefaultUsers();
   const stored = usersByEmail.get(email.toLowerCase().trim());
   if (stored) {
     stored.planId = planId;
     stored.creditsRemaining = creditsRemaining;
+    persistAuthState();
   }
 }
 
@@ -509,6 +480,8 @@ export function getAdminMetrics() {
 }
 
 export function resetAuthForTests(): void {
+  disablePersistence = true;
+  initialized = false;
   usersByEmail.clear();
   auditLogs.length = 0;
   totalAnalysesCount = 0;

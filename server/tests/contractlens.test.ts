@@ -3,12 +3,7 @@ import http from 'node:http';
 import test from 'node:test';
 import { SAMPLE_CONTRACTS } from '../src/data/sampleContracts.js';
 import { createApp, resetAnalysisCacheForTests } from '../src/index.js';
-import {
-  authenticateGoogleUser,
-  createOAuthStateToken,
-  resetAuthForTests,
-  verifyOAuthStateToken,
-} from '../src/services/authStore.js';
+import { resetAuthForTests } from '../src/services/authStore.js';
 import { resetBillingForTests } from '../src/services/billingStore.js';
 import { analyzeContractHeuristically } from '../src/services/heuristicAnalyzer.js';
 import { compareContractVersions } from '../src/services/versionComparer.js';
@@ -184,23 +179,20 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
     });
     assert.equal(planSelectRes.status, 404);
 
-    // Google OAuth state & provider status checks (works with or without cross-site cookie)
-    const authProvidersRes = await fetch(`${baseUrl}/api/auth/providers`);
-    assert.equal(authProvidersRes.status, 200);
-    const providersJson = (await authProvidersRes.json()) as {
-      googleEnabled: boolean;
-      googleRedirectUri: string;
-    };
-    assert.equal(typeof providersJson.googleEnabled, 'boolean');
-    assert.match(providersJson.googleRedirectUri, /\/api\/auth\/google\/callback$/);
+    // Login & change-password flow
+    const changePwdRes = await fetch(`${baseUrl}/api/auth/change-password`, {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Password123', newPassword: 'NewPassword456' }),
+    });
+    assert.equal(changePwdRes.status, 200);
 
-    const oauthState = createOAuthStateToken('http://localhost:3001/api/auth/google/callback');
-    const okWithCookie = verifyOAuthStateToken(oauthState, oauthState);
-    assert.equal(okWithCookie.valid, true);
-    assert.equal(okWithCookie.redirectUri, 'http://localhost:3001/api/auth/google/callback');
-    const okWithoutCookie = verifyOAuthStateToken(oauthState, null);
-    assert.equal(okWithoutCookie.valid, true);
-    assert.equal(verifyOAuthStateToken(oauthState, 'tampered').valid, false);
+    const reloginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'taylor@studio.dev', password: 'NewPassword456' }),
+    });
+    assert.equal(reloginRes.status, 200);
 
     // Purchase checkout flow for the 2 paid credit tiers (Pro +30 credits & Agency Unlimited)
     const createProRes = await fetch(`${baseUrl}/api/billing/checkout/create`, {
@@ -257,9 +249,5 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
     };
     assert.equal(confirmedAgency.billing.planId, 'agency-monthly');
     assert.equal(confirmedAgency.billing.creditsRemaining, 999);
-
-    const googleLogin = authenticateGoogleUser('Priya Agency', 'priya@agency.io');
-    assert.equal(googleLogin.user.role, 'user');
-    assert.equal(googleLogin.user.creditsRemaining, 5);
   });
 });
