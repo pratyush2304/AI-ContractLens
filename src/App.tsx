@@ -4,12 +4,13 @@ import {
   FileSearch,
   GitCompare,
   LogOut,
+  RotateCcw,
   Scale,
   Settings2,
   Shield,
   ShieldCheck,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import type {
   AuthUser,
   BillingPlanId,
@@ -30,13 +31,18 @@ import {
   topUpCredits,
   type AnalyzerCredentials,
 } from './api/client';
-import { AdminDashboard } from './components/AdminDashboard';
 import { AnalysisDashboard } from './components/AnalysisDashboard';
 import { AuthScreen } from './components/AuthScreen';
 import { PricingModal } from './components/PricingModal';
 import { ProviderModal } from './components/ProviderModal';
 import { UploadWorkspace } from './components/UploadWorkspace';
-import { VersionCompareView } from './components/VersionCompareView';
+
+const VersionCompareView = lazy(() =>
+  import('./components/VersionCompareView').then((m) => ({ default: m.VersionCompareView }))
+);
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
 
 type AppView = 'analyze' | 'compare' | 'admin';
 
@@ -64,6 +70,7 @@ export function App() {
   const [compareSeed, setCompareSeed] = useState<{ text: string; name: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastRetryAction, setLastRetryAction] = useState<(() => Promise<void>) | null>(null);
 
   const [pricingOpen, setPricingOpen] = useState(false);
   const [providerOpen, setProviderOpen] = useState(false);
@@ -92,6 +99,7 @@ export function App() {
     setUser(signedInUser);
     setBilling(nextBilling);
     setError(null);
+    setLastRetryAction(null);
     setView(signedInUser.role === 'admin' ? 'admin' : 'analyze');
   };
 
@@ -101,49 +109,46 @@ export function App() {
     setAnalysis(null);
     setCompareSeed(null);
     setError(null);
+    setLastRetryAction(null);
     setView('analyze');
   };
 
-  const handleUploadFile = async (file: File) => {
+  const runActionWithRetry = async (fn: () => Promise<void>) => {
     setLoading(true);
     setError(null);
+    setLastRetryAction(() => fn);
     try {
+      await fn();
+      setLastRetryAction(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to complete request.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUploadFile = (file: File) => {
+    void runActionWithRetry(async () => {
       const res = await analyzeUploadedFile(file, credentials);
       setAnalysis(res.analysis);
       setBilling(res.billing);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to process uploaded contract.');
-    } finally {
-      setLoading(false);
-    }
+    });
   };
 
-  const handleAnalyzeText = async (text: string, documentName: string) => {
-    setLoading(true);
-    setError(null);
-    try {
+  const handleAnalyzeText = (text: string, documentName: string) => {
+    void runActionWithRetry(async () => {
       const res = await analyzeTextOrSample({ text, documentName }, credentials);
       setAnalysis(res.analysis);
       setBilling(res.billing);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to analyze contract text.');
-    } finally {
-      setLoading(false);
-    }
+    });
   };
 
-  const handleAnalyzeSample = async (sampleId: string) => {
-    setLoading(true);
-    setError(null);
-    try {
+  const handleAnalyzeSample = (sampleId: string) => {
+    void runActionWithRetry(async () => {
       const res = await analyzeTextOrSample({ sampleId }, credentials);
       setAnalysis(res.analysis);
       setBilling(res.billing);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to analyze sample contract.');
-    } finally {
-      setLoading(false);
-    }
+    });
   };
 
   const handleSelectPlan = async (planId: BillingPlanId) => {
@@ -280,24 +285,54 @@ export function App() {
         {error && (
           <div className="alert-error" role="alert">
             <AlertCircle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: '2px' }} />
-            <div>
+            <div style={{ flex: 1 }}>
               <strong>Action needed:</strong> {error}
             </div>
+            {lastRetryAction && !loading && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void runActionWithRetry(lastRetryAction)}
+              >
+                <RotateCcw size={14} aria-hidden="true" />
+                Retry
+              </button>
+            )}
           </div>
         )}
 
         {authChecking ? (
-          <div className="card">
-            <p style={{ margin: 0 }}>Checking session…</p>
+          <div className="card" role="status" aria-live="polite">
+            <p style={{ margin: '0 0 0.75rem', fontWeight: 600 }}>Checking session…</p>
+            <div className="skeleton-stack" aria-hidden="true">
+              <div className="skeleton-line skeleton-w-60" />
+              <div className="skeleton-line skeleton-w-100" />
+            </div>
           </div>
         ) : !user ? (
           <AuthScreen onAuthenticated={handleAuthenticated} />
         ) : (
-          <>
+          <Suspense
+            fallback={
+              <div className="card" role="status" aria-live="polite">
+                <p style={{ margin: '0 0 0.75rem', fontWeight: 600 }}>Loading workspace view…</p>
+                <div className="skeleton-stack" aria-hidden="true">
+                  <div className="skeleton-line skeleton-w-75" />
+                  <div className="skeleton-line skeleton-w-100" />
+                </div>
+              </div>
+            }
+          >
             {view === 'analyze' && !analysis && (
               <UploadWorkspace
                 samples={samples}
                 loading={loading}
+                activeProvider={credentials.provider}
+                providerStatus={providerStatus}
+                onUseOfflineEngine={() =>
+                  setCredentials((prev) => ({ ...prev, provider: 'heuristic-demo' }))
+                }
+                onOpenProviderSettings={() => setProviderOpen(true)}
                 onUploadFile={handleUploadFile}
                 onAnalyzeText={handleAnalyzeText}
                 onAnalyzeSample={handleAnalyzeSample}
@@ -310,6 +345,7 @@ export function App() {
                 onReset={() => {
                   setAnalysis(null);
                   setError(null);
+                  setLastRetryAction(null);
                 }}
                 onOpenCompareWithCurrent={(current) => {
                   setCompareSeed({ text: current.rawTextPreview, name: current.documentName });
@@ -328,7 +364,7 @@ export function App() {
             )}
 
             {view === 'admin' && user.role === 'admin' && <AdminDashboard />}
-          </>
+          </Suspense>
         )}
       </main>
 

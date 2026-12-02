@@ -1,11 +1,16 @@
 import {
+  AlertTriangle,
   ArrowLeft,
+  BadgeCheck,
   CalendarClock,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   FileSearch,
   GitCompare,
+  HelpCircle,
+  Info,
   MessageSquareWarning,
   ShieldAlert,
 } from 'lucide-react';
@@ -19,7 +24,7 @@ interface AnalysisDashboardProps {
   onOpenCompareWithCurrent: (analysis: ContractAnalysis) => void;
 }
 
-type TabKey = 'clauses' | 'deadlines' | 'questions' | 'raw';
+type TabKey = 'clauses' | 'completeness' | 'deadlines' | 'questions' | 'raw';
 
 export function AnalysisDashboard({
   analysis,
@@ -35,13 +40,19 @@ export function AnalysisDashboard({
   const searchInputId = useId();
   const tabRefs = useRef<Record<TabKey, HTMLButtonElement | null>>({
     clauses: null,
+    completeness: null,
     deadlines: null,
     questions: null,
     raw: null,
   });
 
+  const missingCount = analysis.missingClauses.filter(
+    (m) => m.status === 'missing_or_unrecognized'
+  ).length;
+
   const tabs: { key: TabKey; label: string; count?: number }[] = [
     { key: 'clauses', label: 'Clauses & Risks', count: analysis.clauses.length },
+    { key: 'completeness', label: 'Missing Protections', count: missingCount },
     { key: 'deadlines', label: 'Deadlines & Renewals', count: analysis.deadlines.length },
     { key: 'questions', label: 'Lawyer Questions', count: analysis.lawyerQuestions.length },
     { key: 'raw', label: 'Extracted Text' },
@@ -96,6 +107,7 @@ export function AnalysisDashboard({
       `> ${analysis.disclaimer}`,
       ``,
       `- **Overall Risk Score:** ${analysis.overallRiskScore}/100 (${analysis.overallRiskLevel} Risk)`,
+      `- **Methodology:** ${analysis.scoreBreakdown.methodologyNote}`,
       `- **Parties:** ${analysis.parties.join(', ')}`,
       `- **Governing Law:** ${analysis.governingLaw}`,
       `- **Engine:** ${analysis.modelUsed} (${analysis.providerUsed})`,
@@ -106,12 +118,19 @@ export function AnalysisDashboard({
       `## Extracted Clauses & Risk Flags`,
       ...analysis.clauses.flatMap((c) => [
         `### [${c.severity.toUpperCase()}] ${c.title} (${c.category})`,
+        `- **Citation Status:** ${c.citationVerified ? 'Verified verbatim in contract' : 'Unverified / check source text'}`,
         `- **Excerpt:** "${c.excerpt}"`,
         `- **Plain English:** ${c.plainEnglish}`,
         `- **Why it matters:** ${c.whyItMatters}`,
         c.suggestedNegotiation ? `- **Suggested ask:** ${c.suggestedNegotiation}` : '',
         ``,
       ]),
+      `## Core Protection Completeness`,
+      ...analysis.missingClauses.map(
+        (m) =>
+          `- **${m.protectionName}** (${m.status === 'present' ? 'Present' : 'Not Detected'}): ${m.summary}`
+      ),
+      ``,
       `## Deadlines & Renewal Windows`,
       ...analysis.deadlines.map(
         (d) => `- **${d.label}** (${d.category}): ${d.dateOrWindow} — ${d.details}`
@@ -187,10 +206,42 @@ export function AnalysisDashboard({
         </div>
       </div>
 
+      {analysis.promptInjectionDetected && (
+        <div className="alert-error" role="alert">
+          <ShieldAlert size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: '2px' }} />
+          <div>
+            <strong>Security Warning:</strong> Embedded AI instruction-like text was found inside
+            this document. Deterministic risk rules remain enforced—inspect this contract carefully.
+          </div>
+        </div>
+      )}
+
+      {(analysis.fallbackNotice || analysis.wasTruncated || analysis.deduplicated) && (
+        <div className="privacy-notice" role="status" style={{ marginBottom: '1rem' }}>
+          <Info size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: '2px' }} />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+            {analysis.fallbackNotice && <span>{analysis.fallbackNotice}</span>}
+            {analysis.wasTruncated && (
+              <span>
+                Note: This contract exceeded the single-pass processing limit and was truncated cleanly
+                at the boundary—verify later appendices manually.
+              </span>
+            )}
+            {analysis.deduplicated && (
+              <span>
+                Duplicate upload detected — served your cached analysis without deducting another credit.
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       <section className="card summary-banner" aria-labelledby="summary-heading">
-        <div className="risk-score-box" data-level={analysis.overallRiskLevel}>
-          <span className="risk-score-number">{analysis.overallRiskScore}</span>
-          <span className="risk-score-label">{analysis.overallRiskLevel} Risk</span>
+        <div>
+          <div className="risk-score-box" data-level={analysis.overallRiskLevel}>
+            <span className="risk-score-number">{analysis.overallRiskScore}</span>
+            <span className="risk-score-label">{analysis.overallRiskLevel} Risk</span>
+          </div>
         </div>
 
         <div>
@@ -212,21 +263,46 @@ export function AnalysisDashboard({
               <strong>Engine:</strong> {analysis.modelUsed}
             </span>
           </div>
+
+          <details style={{ marginTop: '0.75rem', fontSize: '0.84rem', color: 'var(--ink-secondary)' }}>
+            <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+              How this {analysis.overallRiskScore}/100 risk score is calculated
+            </summary>
+            <p style={{ margin: '0.4rem 0 0' }}>
+              {analysis.scoreBreakdown.methodologyNote} Breakdown: 6 base +{' '}
+              {analysis.scoreBreakdown.highRiskPoints} (high-risk) +{' '}
+              {analysis.scoreBreakdown.mediumRiskPoints} (medium-risk) +{' '}
+              {analysis.scoreBreakdown.lowRiskPoints} (low-risk) +{' '}
+              {analysis.scoreBreakdown.missingProtectionPoints} (missing protections).
+            </p>
+          </details>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', minWidth: '170px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', minWidth: '185px' }}>
           <div className="severity-badge" data-severity="high">
             <ShieldAlert size={14} aria-hidden="true" />
-            <span>{highCount} High Risk Flag{highCount === 1 ? '' : 's'}</span>
+            <span>
+              {highCount} High Risk Flag{highCount === 1 ? '' : 's'}
+            </span>
           </div>
           <div className="severity-badge" data-severity="medium">
             <MessageSquareWarning size={14} aria-hidden="true" />
-            <span>{medCount} Medium Risk Flag{medCount === 1 ? '' : 's'}</span>
+            <span>
+              {medCount} Medium Risk Flag{medCount === 1 ? '' : 's'}
+            </span>
           </div>
           <div className="severity-badge" data-severity="low">
             <CalendarClock size={14} aria-hidden="true" />
-            <span>{analysis.deadlines.length} Key Deadline{analysis.deadlines.length === 1 ? '' : 's'}</span>
+            <span>
+              {analysis.deadlines.length} Key Deadline{analysis.deadlines.length === 1 ? '' : 's'}
+            </span>
           </div>
+          {missingCount > 0 && (
+            <div className="severity-badge" data-severity="medium">
+              <HelpCircle size={14} aria-hidden="true" />
+              <span>{missingCount} Omitted Protection{missingCount === 1 ? '' : 's'}</span>
+            </div>
+          )}
         </div>
       </section>
 
@@ -256,11 +332,7 @@ export function AnalysisDashboard({
       </div>
 
       {/* Tab Panel 1: Clauses & Risks */}
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-clauses"
-        hidden={activeTab !== 'clauses'}
-      >
+      <div role="tabpanel" aria-labelledby="tab-clauses" hidden={activeTab !== 'clauses'}>
         <div className="filter-toolbar">
           <search>
             <label htmlFor={searchInputId} className="visually-hidden">
@@ -313,7 +385,25 @@ export function AnalysisDashboard({
                       Category: {clause.category}
                     </span>
                   </div>
-                  <SeverityBadge severity={clause.severity} />
+                  <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <span
+                      className="citation-pill"
+                      data-verified={clause.citationVerified}
+                    >
+                      {clause.citationVerified ? (
+                        <>
+                          <BadgeCheck size={14} aria-hidden="true" />
+                          Verified Quote
+                        </>
+                      ) : (
+                        <>
+                          <AlertTriangle size={14} aria-hidden="true" />
+                          Unverified Excerpt
+                        </>
+                      )}
+                    </span>
+                    <SeverityBadge severity={clause.severity} />
+                  </div>
                 </div>
 
                 <blockquote className="clause-quote">“{clause.excerpt}”</blockquote>
@@ -340,12 +430,50 @@ export function AnalysisDashboard({
         )}
       </div>
 
-      {/* Tab Panel 2: Deadlines & Renewals */}
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-deadlines"
-        hidden={activeTab !== 'deadlines'}
-      >
+      {/* Tab Panel 2: Missing Protections / Completeness */}
+      <div role="tabpanel" aria-labelledby="tab-completeness" hidden={activeTab !== 'completeness'}>
+        <p style={{ marginTop: 0, color: 'var(--ink-secondary)' }}>
+          Distinguishes protections explicitly found in this contract from standard safeguards that
+          appear omitted or unrecognized (and may live in a separate SOW or MSA).
+        </p>
+
+        <ul className="completeness-grid">
+          {analysis.missingClauses.map((item) => {
+            const isPresent = item.status === 'present';
+            return (
+              <li
+                key={item.id}
+                className="clause-card"
+                data-severity={isPresent ? 'standard' : 'medium'}
+              >
+                <div className="clause-header">
+                  <div>
+                    <h3>{item.protectionName}</h3>
+                    <span style={{ fontSize: '0.8rem', color: 'var(--ink-muted)' }}>
+                      Area: {item.category}
+                    </span>
+                  </div>
+                  <span
+                    className="severity-badge"
+                    data-severity={isPresent ? 'standard' : 'medium'}
+                  >
+                    {isPresent ? (
+                      <CheckCircle2 size={14} aria-hidden="true" />
+                    ) : (
+                      <HelpCircle size={14} aria-hidden="true" />
+                    )}
+                    <span>{isPresent ? 'Present in Contract' : 'Not Detected / Omitted'}</span>
+                  </span>
+                </div>
+                <p style={{ margin: 0, fontSize: '0.9rem' }}>{item.summary}</p>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+
+      {/* Tab Panel 3: Deadlines & Renewals */}
+      <div role="tabpanel" aria-labelledby="tab-deadlines" hidden={activeTab !== 'deadlines'}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '0.9rem' }}>
           <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
             Key payment windows, renewal notice cutoffs, and termination timelines detected in this document.
@@ -395,12 +523,8 @@ export function AnalysisDashboard({
         </div>
       </div>
 
-      {/* Tab Panel 3: Lawyer Questions */}
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-questions"
-        hidden={activeTab !== 'questions'}
-      >
+      {/* Tab Panel 4: Lawyer Questions */}
+      <div role="tabpanel" aria-labelledby="tab-questions" hidden={activeTab !== 'questions'}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '0.9rem' }}>
           <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
             Bring these targeted questions to an attorney or contract negotiation call to save review hours.
@@ -461,12 +585,8 @@ export function AnalysisDashboard({
         </ul>
       </div>
 
-      {/* Tab Panel 4: Extracted Text */}
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-raw"
-        hidden={activeTab !== 'raw'}
-      >
+      {/* Tab Panel 5: Extracted Text */}
+      <div role="tabpanel" aria-labelledby="tab-raw" hidden={activeTab !== 'raw'}>
         <div className="card">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.65rem' }}>
             <FileSearch size={18} aria-hidden="true" />

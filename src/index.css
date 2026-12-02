@@ -981,3 +981,102 @@ dialog::backdrop {
   font-weight: 800;
   line-height: 1.1;
 }
+
+.privacy-notice {
+  margin-block-end: 1rem;
+  padding: 0.85rem 1rem;
+  border-radius: var(--radius-sm);
+  background: var(--low-bg);
+  border: 1px solid var(--low-border);
+  color: #0c4a6e;
+  font-size: 0.88rem;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+}
+
+.privacy-notice-warn {
+  background: var(--med-bg);
+  border-color: var(--med-border);
+  color: #78350f;
+}
+
+.citation-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+  color: var(--ink-secondary);
+}
+
+.citation-pill[data-verified='true'] {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  color: #065f46;
+}
+
+.citation-pill[data-verified='false'] {
+  background: var(--med-bg);
+  border-color: var(--med-border);
+  color: var(--med-ink);
+}
+
+.completeness-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 0.9rem;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.skeleton-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-block-start: 0.5rem;
+}
+
+.skeleton-line {
+  block-size: 0.75rem;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #e2e8f0 25%, #f1f5f9 50%, #e2e8f0 75%);
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.4s infinite linear;
+}
+
+.skeleton-w-100 { inline-size: 100%; }
+.skeleton-w-75 { inline-size: 75%; }
+.skeleton-w-60 { inline-size: 60%; }
+
+@keyframes skeleton-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-line {
+    animation: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .app-main {
+    padding: 1rem 0.9rem 2.5rem;
+  }
+  .card {
+    padding: 1rem;
+  }
+  .header-actions {
+    width: 100%;
+  }
+  .pill-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+}

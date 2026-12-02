@@ -17,9 +17,26 @@ export interface ExtractedClause {
   category: ClauseCategory;
   severity: RiskSeverity;
   excerpt: string;
+  citationVerified: boolean;
   plainEnglish: string;
   whyItMatters: string;
   suggestedNegotiation?: string;
+}
+
+export interface MissingClauseCheck {
+  id: string;
+  category: ClauseCategory;
+  protectionName: string;
+  status: 'present' | 'missing_or_unrecognized';
+  summary: string;
+}
+
+export interface RiskScoreBreakdown {
+  highRiskPoints: number;
+  mediumRiskPoints: number;
+  lowRiskPoints: number;
+  missingProtectionPoints: number;
+  methodologyNote: string;
 }
 
 export interface ContractDeadline {
@@ -48,12 +65,18 @@ export interface ContractAnalysis {
   modelUsed: string;
   overallRiskScore: number; // 0 to 100
   overallRiskLevel: 'High' | 'Moderate' | 'Low';
+  scoreBreakdown: RiskScoreBreakdown;
   executiveSummary: string;
   parties: string[];
   governingLaw: string;
   wordCount: number;
   characterCount: number;
+  wasTruncated: boolean;
+  promptInjectionDetected: boolean;
+  fallbackNotice?: string;
+  deduplicated?: boolean;
   clauses: ExtractedClause[];
+  missingClauses: MissingClauseCheck[];
   deadlines: ContractDeadline[];
   lawyerQuestions: LawyerQuestion[];
   disclaimer: string;

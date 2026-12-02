@@ -93,6 +93,21 @@ export function setExactBillingForUser(
   return { ...next };
 }
 
+export function hasAnalysisCredit(
+  userEmail = 'default',
+  isAdmin = false
+): { allowed: boolean; billing: BillingState } {
+  const key = userEmail.toLowerCase().trim();
+  const current = getBillingState(key, isAdmin);
+  if (current.planId === 'agency-monthly' || isAdmin) {
+    return { allowed: true, billing: { ...current } };
+  }
+  return {
+    allowed: current.creditsRemaining > 0,
+    billing: { ...current },
+  };
+}
+
 export function consumeAnalysisCredit(
   userEmail = 'default',
   isAdmin = false

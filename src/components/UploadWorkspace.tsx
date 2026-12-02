@@ -1,10 +1,14 @@
-import { FileText, FileUp, Sparkles } from 'lucide-react';
+import { FileText, FileUp, Lock, ShieldAlert, Sparkles } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
-import type { SampleContract } from '../../shared/types';
+import type { LLMProviderName, ProviderStatus, SampleContract } from '../../shared/types';
 
 interface UploadWorkspaceProps {
   samples: SampleContract[];
   loading: boolean;
+  activeProvider: LLMProviderName;
+  providerStatus: ProviderStatus | null;
+  onUseOfflineEngine: () => void;
+  onOpenProviderSettings: () => void;
   onUploadFile: (file: File) => void;
   onAnalyzeText: (text: string, documentName: string) => void;
   onAnalyzeSample: (sampleId: string) => void;
@@ -13,6 +17,10 @@ interface UploadWorkspaceProps {
 export function UploadWorkspace({
   samples,
   loading,
+  activeProvider,
+  providerStatus,
+  onUseOfflineEngine,
+  onOpenProviderSettings,
   onUploadFile,
   onAnalyzeText,
   onAnalyzeSample,
@@ -26,10 +34,21 @@ export function UploadWorkspace({
   const [showPaste, setShowPaste] = useState(false);
   const [pastedName, setPastedName] = useState('Client_Service_Agreement.txt');
   const [pastedText, setPastedText] = useState('');
+  const [selectedFileMeta, setSelectedFileMeta] = useState<string | null>(null);
+
+  const effectiveProvider =
+    activeProvider === 'auto' ? providerStatus?.activeDefault ?? 'heuristic-demo' : activeProvider;
+  const isExternalAi = effectiveProvider !== 'heuristic-demo';
 
   const handleFiles = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0 || loading) return;
-    onUploadFile(fileList[0]);
+    const file = fileList[0];
+    const sizeLabel =
+      file.size >= 1024 * 1024
+        ? `${(file.size / (1024 * 1024)).toFixed(2)} MB`
+        : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+    setSelectedFileMeta(`${file.name} (${sizeLabel})`);
+    onUploadFile(file);
   };
 
   return (
@@ -39,9 +58,44 @@ export function UploadWorkspace({
           Upload a contract for plain-English risk review
         </h2>
         <p style={{ color: 'var(--ink-secondary)', marginTop: 0 }}>
-          Supports <strong>PDF (.pdf)</strong>, <strong>Word (.docx)</strong>, and plain text
-          (<code>.txt</code>) up to 10 MB.
+          Supports <strong>PDF (.pdf)</strong>, <strong>Word (.docx)</strong>, and plain text (
+          <code>.txt</code>). Files are validated by actual content signature and never saved to disk.
         </p>
+
+        <div
+          className={isExternalAi ? 'privacy-notice privacy-notice-warn' : 'privacy-notice'}
+          role="region"
+          aria-label="Data privacy disclosure"
+        >
+          {isExternalAi ? (
+            <ShieldAlert size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: '2px' }} />
+          ) : (
+            <Lock size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: '2px' }} />
+          )}
+          <div style={{ flex: 1 }}>
+            {isExternalAi ? (
+              <>
+                <strong>External AI Disclosure:</strong> Extracted contract text (up to 40,000
+                characters) will be sent to <strong>{effectiveProvider}</strong> for analysis. Do not
+                upload strictly confidential contracts unless permitted, or switch to offline mode.
+                <div style={{ marginTop: '0.45rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-sm" onClick={onUseOfflineEngine}>
+                    Switch to Offline Engine
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={onOpenProviderSettings}>
+                    Engine Settings
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <strong>Local Processing Mode:</strong> Your contract is parsed in memory by the
+                built-in Clause Risk Engine — <strong>zero third-party AI transmission</strong> and
+                zero persistent file storage.
+              </>
+            )}
+          </div>
+        </div>
 
         <div
           className="dropzone"
@@ -64,7 +118,7 @@ export function UploadWorkspace({
             Drag and drop your PDF or DOCX contract here
           </p>
           <p style={{ margin: '0 0 1rem', fontSize: '0.86rem', color: 'var(--ink-muted)' }}>
-            Extracts key clauses, flags unusual risks, maps deadlines, and prepares lawyer questions.
+            Extracts verified citations, missing protections, deadlines, and lawyer questions.
           </p>
 
           <input
@@ -100,14 +154,25 @@ export function UploadWorkspace({
               {showPaste ? 'Hide text input' : 'Paste contract text instead'}
             </button>
           </div>
+
+          {selectedFileMeta && (
+            <p style={{ margin: '0.75rem 0 0', fontSize: '0.82rem', color: 'var(--ink-secondary)' }}>
+              Selected: <strong>{selectedFileMeta}</strong>
+            </p>
+          )}
         </div>
 
         {loading && (
-          <div className="progress-wrap" role="status">
+          <div className="progress-wrap" role="status" aria-live="polite">
             <label htmlFor="analyze-progress" style={{ fontWeight: 600, fontSize: '0.88rem' }}>
-              Extracting clauses, deadlines, and risk signals…
+              Validating file signature, grounding citations, and computing deterministic risk score…
             </label>
             <progress id="analyze-progress" />
+            <div className="skeleton-stack" aria-hidden="true">
+              <div className="skeleton-line skeleton-w-75" />
+              <div className="skeleton-line skeleton-w-100" />
+              <div className="skeleton-line skeleton-w-60" />
+            </div>
           </div>
         )}
 
@@ -142,7 +207,11 @@ export function UploadWorkspace({
                 minLength={40}
               />
             </div>
-            <button type="submit" className="btn btn-primary" disabled={loading || pastedText.trim().length < 40}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={loading || pastedText.trim().length < 40}
+            >
               Analyze Pasted Contract
             </button>
           </form>

@@ -2,9 +2,10 @@ import cors from 'cors';
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { BillingPlanId, LLMProviderName } from '../../shared/types.js';
+import type { BillingPlanId, ContractAnalysis, LLMProviderName } from '../../shared/types.js';
 import { SAMPLE_CONTRACTS } from './data/sampleContracts.js';
 import {
   attachUser,
@@ -24,6 +25,7 @@ import {
   addDocumentCredits,
   consumeAnalysisCredit,
   getBillingState,
+  hasAnalysisCredit,
   selectBillingPlan,
   setExactBillingForUser,
 } from './services/billingStore.js';
@@ -35,6 +37,98 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
 });
+
+interface CachedAnalysisEntry {
+  analysis: ContractAnalysis;
+  expiresAt: number;
+}
+
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 80;
+const analysisCache = new Map<string, CachedAnalysisEntry>();
+const inFlightAnalyses = new Map<string, Promise<ContractAnalysis>>();
+
+function buildDedupKey(
+  userEmail: string,
+  provider: string,
+  model: string,
+  text: string
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${userEmail}|${provider}|${model}|${text}`)
+    .digest('hex');
+}
+
+async function runDeduplicatedAnalysis(params: {
+  userEmail: string;
+  isAdmin: boolean;
+  text: string;
+  documentName: string;
+  fileType: ContractAnalysis['fileType'];
+  provider?: LLMProviderName;
+  apiKey?: string;
+  model?: string;
+  wasTruncated?: boolean;
+}) {
+  const dedupKey = buildDedupKey(
+    params.userEmail,
+    params.provider || 'auto',
+    params.model || '',
+    params.text
+  );
+
+  const cached = analysisCache.get(dedupKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    const billing = getBillingState(params.userEmail, params.isAdmin);
+    return {
+      analysis: { ...cached.analysis, deduplicated: true },
+      billing,
+      wasCached: true,
+    };
+  }
+
+  let promise = inFlightAnalyses.get(dedupKey);
+  const isLeader = !promise;
+
+  if (!promise) {
+    promise = analyzeContract(params.text, params.documentName, params.fileType, {
+      preferredProvider: params.provider,
+      overrideApiKey: params.apiKey,
+      overrideModel: params.model,
+      wasTruncated: params.wasTruncated,
+    });
+    inFlightAnalyses.set(dedupKey, promise);
+  }
+
+  try {
+    const analysis = await promise;
+    if (isLeader) {
+      if (analysisCache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = analysisCache.keys().next().value;
+        if (oldestKey) analysisCache.delete(oldestKey);
+      }
+      analysisCache.set(dedupKey, { analysis, expiresAt: Date.now() + CACHE_TTL_MS });
+      const consumed = consumeAnalysisCredit(params.userEmail, params.isAdmin);
+      return { analysis, billing: consumed.billing, wasCached: false };
+    }
+
+    return {
+      analysis: { ...analysis, deduplicated: true },
+      billing: getBillingState(params.userEmail, params.isAdmin),
+      wasCached: true,
+    };
+  } finally {
+    if (isLeader) {
+      inFlightAnalyses.delete(dedupKey);
+    }
+  }
+}
+
+export function resetAnalysisCacheForTests(): void {
+  analysisCache.clear();
+  inFlightAnalyses.clear();
+}
 
 export function createApp() {
   const app = express();
@@ -178,7 +272,7 @@ export function createApp() {
         }
 
         const isAdmin = req.user!.role === 'admin';
-        const creditCheck = consumeAnalysisCredit(req.user!.email, isAdmin);
+        const creditCheck = hasAnalysisCredit(req.user!.email, isAdmin);
         if (!creditCheck.allowed) {
           return res.status(402).json({
             error:
@@ -199,24 +293,32 @@ export function createApp() {
         const overrideModel =
           typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
 
-        const analysis = await analyzeContract(parsed.text, req.file.originalname, parsed.fileType, {
-          preferredProvider,
-          overrideApiKey,
-          overrideModel,
+        const { analysis, billing, wasCached } = await runDeduplicatedAnalysis({
+          userEmail: req.user!.email,
+          isAdmin,
+          text: parsed.text,
+          documentName: req.file.originalname,
+          fileType: parsed.fileType,
+          provider: preferredProvider,
+          apiKey: overrideApiKey,
+          model: overrideModel,
+          wasTruncated: parsed.wasTruncated,
         });
 
-        recordAudit(
-          {
-            userEmail: req.user!.email,
-            userRole: req.user!.role,
-            action: 'ANALYZE_UPLOAD',
-            detail: `Analyzed ${req.file.originalname} (${parsed.fileType.toUpperCase()})`,
-            riskLevel: analysis.overallRiskLevel,
-          },
-          true
-        );
+        if (!wasCached) {
+          recordAudit(
+            {
+              userEmail: req.user!.email,
+              userRole: req.user!.role,
+              action: 'ANALYZE_UPLOAD',
+              detail: `Analyzed ${parsed.fileType.toUpperCase()} document (${analysis.wordCount} words)`,
+              riskLevel: analysis.overallRiskLevel,
+            },
+            true
+          );
+        }
 
-        return res.json({ analysis, billing: creditCheck.billing });
+        return res.json({ analysis, billing });
       } catch (error) {
         const message =
           error instanceof Error ? error.message : 'Failed to analyze uploaded contract.';
@@ -258,7 +360,7 @@ export function createApp() {
       }
 
       const isAdmin = req.user!.role === 'admin';
-      const creditCheck = consumeAnalysisCredit(req.user!.email, isAdmin);
+      const creditCheck = hasAnalysisCredit(req.user!.email, isAdmin);
       if (!creditCheck.allowed) {
         return res.status(402).json({
           error:
@@ -267,24 +369,35 @@ export function createApp() {
         });
       }
 
-      const analysis = await analyzeContract(normalized, targetName, fileType, {
-        preferredProvider: provider,
-        overrideApiKey: apiKey?.trim(),
-        overrideModel: model?.trim(),
+      const wasTruncated = normalized.length > 120_000;
+      const boundedText = normalized.slice(0, 120_000);
+
+      const { analysis, billing, wasCached } = await runDeduplicatedAnalysis({
+        userEmail: req.user!.email,
+        isAdmin,
+        text: boundedText,
+        documentName: targetName,
+        fileType,
+        provider,
+        apiKey: apiKey?.trim(),
+        model: model?.trim(),
+        wasTruncated,
       });
 
-      recordAudit(
-        {
-          userEmail: req.user!.email,
-          userRole: req.user!.role,
-          action: 'ANALYZE_TEXT',
-          detail: `Analyzed ${targetName}`,
-          riskLevel: analysis.overallRiskLevel,
-        },
-        true
-      );
+      if (!wasCached) {
+        recordAudit(
+          {
+            userEmail: req.user!.email,
+            userRole: req.user!.role,
+            action: 'ANALYZE_TEXT',
+            detail: `Analyzed ${fileType === 'sample' ? targetName : 'pasted contract'} (${analysis.wordCount} words)`,
+            riskLevel: analysis.overallRiskLevel,
+          },
+          true
+        );
+      }
 
-      return res.json({ analysis, billing: creditCheck.billing });
+      return res.json({ analysis, billing });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to analyze contract text.';
       return res.status(400).json({ error: message });
@@ -345,7 +458,7 @@ export function createApp() {
           userEmail: req.user!.email,
           userRole: req.user!.role,
           action: 'COMPARE_VERSIONS',
-          detail: `Compared ${v1Name} vs ${v2Name} (delta ${comparison.riskDelta})`,
+          detail: `Compared two versions (risk delta ${comparison.riskDelta})`,
         });
         return res.json({ comparison });
       } catch (error) {
