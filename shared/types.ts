@@ -56,10 +56,16 @@ export interface LawyerQuestion {
   context: string;
 }
 
+export type ExtractionMethod = 'pdf-text' | 'pdf-ocr' | 'docx' | 'txt' | 'text';
+
+export type AnalysisPerspective = 'general' | 'freelancer' | 'buyer' | 'agency';
+
 export interface ContractAnalysis {
   id: string;
   documentName: string;
   fileType: 'pdf' | 'docx' | 'txt' | 'sample';
+  extractionMethod?: ExtractionMethod;
+  perspective?: AnalysisPerspective;
   analyzedAt: string;
   providerUsed: 'heuristic-demo' | 'openai' | 'gemini' | 'anthropic';
   modelUsed: string;
@@ -183,6 +189,25 @@ export interface CheckoutInitResponse {
   creditsLabel: string;
   checkoutUrl?: string;
   orderToken?: string;
+}
+
+export interface AnalysisHistorySummary {
+  id: string;
+  documentName: string;
+  fileType: ContractAnalysis['fileType'];
+  extractionMethod?: ExtractionMethod;
+  perspective?: AnalysisPerspective;
+  analyzedAt: string;
+  overallRiskScore: number;
+  overallRiskLevel: ContractAnalysis['overallRiskLevel'];
+  wordCount: number;
+  providerUsed: ContractAnalysis['providerUsed'];
+  clauseCount: number;
+}
+
+export interface AnalysisHistoryRecord extends AnalysisHistorySummary {
+  userEmail: string;
+  analysis: ContractAnalysis;
 }
 
 export interface AdminOverview {

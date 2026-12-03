@@ -1,8 +1,10 @@
 import {
   AlertCircle,
+  Clock,
   CreditCard,
   FileSearch,
   GitCompare,
+  Lock,
   LogOut,
   RotateCcw,
   Settings2,
@@ -11,22 +13,27 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { lazy, Suspense, useEffect, useState } from 'react';
+import { getProviderPolicyForPlan } from '../shared/providerPolicy';
 import type {
+  AnalysisHistorySummary,
+  AnalysisPerspective,
   AuthUser,
   BillingState,
   ContractAnalysis,
   ProviderStatus,
-  SampleContract,
 } from '../shared/types';
 import {
   analyzeTextOrSample,
   analyzeUploadedFile,
+  clearHistory,
   confirmCheckoutPurchase,
+  deleteHistoryItem,
   fetchAuthProviders,
   fetchBillingState,
   fetchCurrentUser,
+  fetchHistory,
+  fetchHistoryItem,
   fetchProviderStatus,
-  fetchSamples,
   logoutUser,
   type AnalyzerCredentials,
 } from './api/client';
@@ -39,18 +46,21 @@ import { UploadWorkspace } from './components/UploadWorkspace';
 const VersionCompareView = lazy(() =>
   import('./components/VersionCompareView').then((m) => ({ default: m.VersionCompareView }))
 );
+const HistoryView = lazy(() =>
+  import('./components/HistoryView').then((m) => ({ default: m.HistoryView }))
+);
 const AdminDashboard = lazy(() =>
   import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
 );
 
-type AppView = 'analyze' | 'compare' | 'admin';
+type AppView = 'analyze' | 'compare' | 'history' | 'admin';
 
 export function App() {
   const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState<AuthUser | null>(null);
 
   const [view, setView] = useState<AppView>('analyze');
-  const [samples, setSamples] = useState<SampleContract[]>([]);
+  const [history, setHistory] = useState<AnalysisHistorySummary[]>([]);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
   const [stripeEnabled, setStripeEnabled] = useState(false);
   const [billing, setBilling] = useState<BillingState>({
@@ -64,6 +74,7 @@ export function App() {
     provider: 'auto',
     apiKey: '',
     model: '',
+    perspective: 'general',
   });
 
   const [analysis, setAnalysis] = useState<ContractAnalysis | null>(null);
@@ -76,20 +87,35 @@ export function App() {
   const [providerOpen, setProviderOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
 
+  const refreshHistory = async () => {
+    const items = await fetchHistory().catch(() => []);
+    setHistory(items);
+  };
+
+  useEffect(() => {
+    const policy = getProviderPolicyForPlan(billing.planId, user?.role ?? 'user');
+    const isAllowed = policy.some((p) => p.id === credentials.provider && !p.locked);
+    if (!isAllowed && credentials.provider !== 'auto') {
+      setCredentials((prev) => ({ ...prev, provider: 'auto' }));
+    }
+  }, [billing.planId, user?.role, credentials.provider]);
+
   useEffect(() => {
     void (async () => {
       try {
         const [{ user: me }, authProviders] = await Promise.all([
           fetchCurrentUser(),
           fetchAuthProviders().catch(() => ({ stripeEnabled: false })),
-          fetchSamples().then(setSamples).catch(() => undefined),
           fetchProviderStatus().then(setProviderStatus).catch(() => undefined),
         ]);
         setStripeEnabled(authProviders.stripeEnabled);
 
         if (me) {
           setUser(me);
-          const nextBilling = await fetchBillingState().catch(() => null);
+          const [nextBilling] = await Promise.all([
+            fetchBillingState().catch(() => null),
+            refreshHistory(),
+          ]);
           if (nextBilling) setBilling(nextBilling);
 
           const searchParams = new URLSearchParams(window.location.search);
@@ -124,16 +150,19 @@ export function App() {
     setNotice(null);
     setLastRetryAction(null);
     setView(signedInUser.role === 'admin' ? 'admin' : 'analyze');
+    void refreshHistory();
   };
 
   const handleLogout = async () => {
     await logoutUser();
     setUser(null);
+    setHistory([]);
     setAnalysis(null);
     setCompareSeed(null);
     setError(null);
     setNotice(null);
     setLastRetryAction(null);
+    setCredentials((prev) => ({ ...prev, provider: 'auto', apiKey: '', model: '' }));
     setView('analyze');
   };
 
@@ -157,6 +186,7 @@ export function App() {
       const res = await analyzeUploadedFile(file, credentials);
       setAnalysis(res.analysis);
       setBilling(res.billing);
+      void refreshHistory();
     });
   };
 
@@ -165,14 +195,29 @@ export function App() {
       const res = await analyzeTextOrSample({ text, documentName }, credentials);
       setAnalysis(res.analysis);
       setBilling(res.billing);
+      void refreshHistory();
     });
   };
 
-  const handleAnalyzeSample = (sampleId: string) => {
+  const handleOpenHistoryItem = (id: string) => {
     void runActionWithRetry(async () => {
-      const res = await analyzeTextOrSample({ sampleId }, credentials);
-      setAnalysis(res.analysis);
-      setBilling(res.billing);
+      const record = await fetchHistoryItem(id);
+      setAnalysis(record.analysis);
+      setView('analyze');
+    });
+  };
+
+  const handleDeleteHistoryItem = (id: string) => {
+    void runActionWithRetry(async () => {
+      await deleteHistoryItem(id);
+      setHistory((prev) => prev.filter((item) => item.id !== id));
+    });
+  };
+
+  const handleClearHistory = () => {
+    void runActionWithRetry(async () => {
+      await clearHistory();
+      setHistory([]);
     });
   };
 
@@ -223,6 +268,14 @@ export function App() {
                   <GitCompare size={15} aria-hidden="true" />
                   Compare
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={view === 'history'}
+                  onClick={() => setView('history')}
+                >
+                  <Clock size={15} aria-hidden="true" />
+                  History{history.length > 0 ? ` (${history.length})` : ''}
+                </button>
                 {user.role === 'admin' && (
                   <button
                     type="button"
@@ -262,10 +315,16 @@ export function App() {
                   onClick={() => setProviderOpen(true)}
                   aria-label="Analyzer engine settings"
                 >
-                  <Settings2 size={14} aria-hidden="true" />
+                  {user.role !== 'admin' && billing.planId === 'pay-per-doc' ? (
+                    <Lock size={14} aria-hidden="true" />
+                  ) : (
+                    <Settings2 size={14} aria-hidden="true" />
+                  )}
                   <span>
                     {credentials.provider === 'auto'
-                      ? providerStatus?.activeDefault === 'heuristic-demo' || !providerStatus
+                      ? user.role !== 'admin' && billing.planId === 'pay-per-doc'
+                        ? 'Auto AI'
+                        : providerStatus?.activeDefault === 'heuristic-demo' || !providerStatus
                         ? 'Local AI'
                         : providerStatus.activeDefault
                       : credentials.provider === 'heuristic-demo'
@@ -358,17 +417,21 @@ export function App() {
           >
             {view === 'analyze' && !analysis && (
               <UploadWorkspace
-                samples={samples}
                 loading={loading}
                 activeProvider={credentials.provider}
+                perspective={(credentials.perspective ?? 'general') as AnalysisPerspective}
+                planId={billing.planId}
+                userRole={user.role}
                 providerStatus={providerStatus}
-                onUseOfflineEngine={() =>
-                  setCredentials((prev) => ({ ...prev, provider: 'heuristic-demo' }))
+                history={history}
+                onChangePerspective={(next) =>
+                  setCredentials((prev) => ({ ...prev, perspective: next }))
                 }
                 onOpenProviderSettings={() => setProviderOpen(true)}
                 onUploadFile={handleUploadFile}
                 onAnalyzeText={handleAnalyzeText}
-                onAnalyzeSample={handleAnalyzeSample}
+                onOpenHistoryItem={handleOpenHistoryItem}
+                onOpenHistoryTab={() => setView('history')}
               />
             )}
 
@@ -390,9 +453,19 @@ export function App() {
             {view === 'compare' && (
               <VersionCompareView
                 key={compareSeed?.name || 'default-compare'}
-                samples={samples}
+                history={history}
                 initialV1Text={compareSeed?.text ?? ''}
                 initialV1Name={compareSeed?.name ?? 'Version 1 (Original)'}
+              />
+            )}
+
+            {view === 'history' && (
+              <HistoryView
+                history={history}
+                loading={loading}
+                onOpenItem={handleOpenHistoryItem}
+                onDeleteItem={handleDeleteHistoryItem}
+                onClearAll={handleClearHistory}
               />
             )}
 
@@ -410,7 +483,10 @@ export function App() {
         open={providerOpen}
         status={providerStatus}
         credentials={credentials}
+        planId={billing.planId}
+        userRole={user?.role ?? 'user'}
         onChange={setCredentials}
+        onOpenUpgrade={() => setCheckoutOpen(true)}
         onClose={() => setProviderOpen(false)}
       />
 

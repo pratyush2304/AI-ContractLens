@@ -1598,3 +1598,31 @@ dialog::backdrop {
     display: none;
   }
 }
+
+/* AI Engine Tier Lock Matrix */
+.engine-lock-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-block-start: 0.35rem;
+}
+
+.engine-lock-row {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  padding: 0.65rem 0.85rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.engine-lock-row[data-locked='true'] {
+  opacity: 0.72;
+}
+
+.engine-lock-row[data-selected='true'] {
+  border-color: var(--ink-primary);
+  background: var(--bg-surface);
+}

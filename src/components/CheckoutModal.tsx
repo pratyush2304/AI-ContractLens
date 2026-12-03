@@ -29,7 +29,11 @@ const TIERS: {
     cadence: 'on signup',
     badge: 'Included',
     description: 'Try ContractLens AI with 5 starter credits.',
-    features: ['5 contract risk reviews', 'Verified quote citations', 'Lawyer prep questions'],
+    features: [
+      '5 contract risk reviews (PDF & OCR)',
+      'Auto (Server default) AI engine',
+      'Lawyer prep questions & History',
+    ],
     purchasable: false,
   },
   {
@@ -41,8 +45,8 @@ const TIERS: {
     description: 'Built for active freelancers & growing startups.',
     features: [
       '+30 document review credits',
-      'Full v1 vs. v2 version redline diff',
-      'Calendar (.ics) & Markdown exports',
+      'Local AI & Google Gemini engines',
+      'Version redline diff & .ics / .md exports',
     ],
     purchasable: true,
   },
@@ -54,9 +58,9 @@ const TIERS: {
     badge: 'Best Value',
     description: 'Unlimited contract reviews for agencies & SMBs.',
     features: [
-      'Unlimited contract reviews',
-      'Unlimited version comparisons',
-      'Priority AI engine support',
+      'Unlimited reviews & comparisons',
+      'All AI engines (OpenAI, Claude, Gemini, Local AI)',
+      'Priority analysis engine support',
     ],
     purchasable: true,
   },

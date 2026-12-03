@@ -156,8 +156,15 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               required
-              placeholder="you@company.com"
+              placeholder={
+                mode === 'register' ? 'you@gmail.com or you@outlook.com' : 'you@company.com'
+              }
             />
+            {mode === 'register' && (
+              <span style={{ fontSize: '0.74rem', color: 'var(--ink-secondary)', marginTop: '0.15rem' }}>
+                Account creation accepts <code>@gmail.com</code> or <code>@outlook.com</code> addresses only.
+              </span>
+            )}
           </div>
 
           <div className="field-group">

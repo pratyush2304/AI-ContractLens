@@ -275,6 +275,16 @@ export function AnalysisDashboard({
             <span className="meta-chip">
               <strong>Engine:</strong> {analysis.modelUsed}
             </span>
+            {analysis.extractionMethod === 'pdf-ocr' && (
+              <span className="meta-chip" style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}>
+                <strong>Source:</strong> Scanned PDF (OCR)
+              </span>
+            )}
+            {analysis.perspective && analysis.perspective !== 'general' && (
+              <span className="meta-chip">
+                <strong>Perspective:</strong> {analysis.perspective}
+              </span>
+            )}
           </div>
 
           <details style={{ marginTop: '0.75rem', fontSize: '0.84rem', color: 'var(--ink-secondary)' }}>

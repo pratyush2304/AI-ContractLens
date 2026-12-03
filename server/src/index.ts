@@ -5,7 +5,14 @@ import multer from 'multer';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { BillingPlanId, ContractAnalysis, LLMProviderName } from '../../shared/types.js';
+import type {
+  AnalysisPerspective,
+  BillingPlanId,
+  ContractAnalysis,
+  ExtractionMethod,
+  LLMProviderName,
+} from '../../shared/types.js';
+import { isProviderAllowedForPlan } from '../../shared/providerPolicy.js';
 import { SAMPLE_CONTRACTS } from './data/sampleContracts.js';
 import {
   attachUser,
@@ -34,6 +41,14 @@ import {
   type PaidPlanId,
 } from './services/billingStore.js';
 import { normalizeContractText, parseUploadedContract } from './services/documentParser.js';
+import { analyzeContractHeuristically } from './services/heuristicAnalyzer.js';
+import {
+  clearUserHistory,
+  deleteUserHistoryItem,
+  getUserHistoryItem,
+  listUserHistory,
+  saveAnalysisToHistory,
+} from './services/historyStore.js';
 import { analyzeContract, getProviderStatus } from './services/llmAnalyzer.js';
 import { compareContractVersions } from './services/versionComparer.js';
 
@@ -52,15 +67,36 @@ const MAX_CACHE_ENTRIES = 80;
 const analysisCache = new Map<string, CachedAnalysisEntry>();
 const inFlightAnalyses = new Map<string, Promise<ContractAnalysis>>();
 
+function parsePerspective(raw: unknown): AnalysisPerspective {
+  if (raw === 'freelancer' || raw === 'buyer' || raw === 'agency' || raw === 'general') {
+    return raw;
+  }
+  return 'general';
+}
+
+function normalizeRequestedProvider(raw: unknown): LLMProviderName {
+  if (
+    raw === 'auto' ||
+    raw === 'heuristic-demo' ||
+    raw === 'openai' ||
+    raw === 'gemini' ||
+    raw === 'anthropic'
+  ) {
+    return raw;
+  }
+  return 'auto';
+}
+
 function buildDedupKey(
   userEmail: string,
   provider: string,
   model: string,
+  perspective: AnalysisPerspective,
   text: string
 ): string {
   return crypto
     .createHash('sha256')
-    .update(`${userEmail}|${provider}|${model}|${text}`)
+    .update(`${userEmail}|${provider}|${model}|${perspective}|${text}`)
     .digest('hex');
 }
 
@@ -81,6 +117,8 @@ async function runDeduplicatedAnalysis(params: {
   text: string;
   documentName: string;
   fileType: ContractAnalysis['fileType'];
+  extractionMethod: ExtractionMethod;
+  perspective: AnalysisPerspective;
   provider?: LLMProviderName;
   apiKey?: string;
   model?: string;
@@ -90,6 +128,7 @@ async function runDeduplicatedAnalysis(params: {
     params.userEmail,
     params.provider || 'auto',
     params.model || '',
+    params.perspective,
     params.text
   );
 
@@ -112,7 +151,11 @@ async function runDeduplicatedAnalysis(params: {
       overrideApiKey: params.apiKey,
       overrideModel: params.model,
       wasTruncated: params.wasTruncated,
-    });
+    }).then((res) => ({
+      ...res,
+      extractionMethod: params.extractionMethod,
+      perspective: params.perspective,
+    }));
     inFlightAnalyses.set(dedupKey, promise);
   }
 
@@ -125,6 +168,7 @@ async function runDeduplicatedAnalysis(params: {
       }
       analysisCache.set(dedupKey, { analysis, expiresAt: Date.now() + CACHE_TTL_MS });
       const consumed = consumeAnalysisCredit(params.userEmail, params.isAdmin);
+      saveAnalysisToHistory(params.userEmail, analysis);
       return { analysis, billing: consumed.billing, wasCached: false };
     }
 
@@ -434,6 +478,79 @@ export function createApp() {
     }
   );
 
+  // --- Analysis File History Endpoints ---
+
+  app.get('/api/history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json({ history: listUserHistory(req.user!.email) });
+  });
+
+  app.get('/api/history/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      return res.status(400).json({ error: 'History item id is required.' });
+    }
+    const item = getUserHistoryItem(req.user!.email, id);
+    if (!item) {
+      return res.status(404).json({ error: 'History record not found.' });
+    }
+    return res.json({ item });
+  });
+
+  app.delete('/api/history/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      return res.status(400).json({ error: 'History item id is required.' });
+    }
+    const removed = deleteUserHistoryItem(req.user!.email, id);
+    if (!removed) {
+      return res.status(404).json({ error: 'History record not found.' });
+    }
+    return res.json({ ok: true });
+  });
+
+  app.delete('/api/history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    clearUserHistory(req.user!.email);
+    res.json({ ok: true });
+  });
+
+  // --- Instant Single-Clause Risk Screener (replaces sample contracts) ---
+
+  app.post('/api/clause/screen', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { clauseText, perspective: rawPerspective } = req.body as {
+        clauseText?: unknown;
+        perspective?: unknown;
+      };
+      if (typeof clauseText !== 'string') {
+        return res.status(400).json({ error: 'Please paste a clause paragraph to screen.' });
+      }
+      const normalized = normalizeContractText(clauseText);
+      if (normalized.length < 20) {
+        return res
+          .status(400)
+          .json({ error: 'Please enter at least 20 characters of contract clause language.' });
+      }
+      if (normalized.length > 6000) {
+        return res
+          .status(400)
+          .json({ error: 'Clause quick-check is limited to 6,000 characters. Upload full documents on the left.' });
+      }
+      const perspective = parsePerspective(rawPerspective);
+      const screened = analyzeContractHeuristically(normalized, 'Clause_Screener.txt', 'txt');
+      return res.json({
+        perspective,
+        overallRiskScore: screened.overallRiskScore,
+        overallRiskLevel: screened.overallRiskLevel,
+        executiveSummary: screened.executiveSummary,
+        clauses: screened.clauses.slice(0, 4),
+        missingClauses: screened.missingClauses.filter((m) => m.status === 'missing_or_unrecognized').slice(0, 3),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to screen clause.';
+      return res.status(400).json({ error: message });
+    }
+  });
+
   // --- Protected Analysis Endpoints ---
 
   app.post(
@@ -445,7 +562,7 @@ export function createApp() {
         if (!req.file) {
           return res
             .status(400)
-            .json({ error: 'No contract file provided. Upload a PDF, DOCX, or TXT file.' });
+            .json({ error: 'No contract file provided. Upload a PDF (text or scanned), DOCX, or TXT file.' });
         }
 
         const isAdmin = req.user!.role === 'admin';
@@ -458,13 +575,23 @@ export function createApp() {
           });
         }
 
+        const requestedProvider = normalizeRequestedProvider(req.body?.provider);
+        const providerPolicy = isProviderAllowedForPlan(
+          requestedProvider,
+          creditCheck.billing.planId,
+          req.user!.role
+        );
+        if (!providerPolicy.allowed) {
+          return res.status(403).json({ error: providerPolicy.reason });
+        }
+
         const parsed = await parseUploadedContract(
           req.file.buffer,
           req.file.originalname,
           req.file.mimetype
         );
 
-        const preferredProvider = req.body?.provider as LLMProviderName | undefined;
+        const perspective = parsePerspective(req.body?.perspective);
         const overrideApiKey =
           typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : undefined;
         const overrideModel =
@@ -476,7 +603,9 @@ export function createApp() {
           text: parsed.text,
           documentName: req.file.originalname,
           fileType: parsed.fileType,
-          provider: preferredProvider,
+          extractionMethod: parsed.extractionMethod,
+          perspective,
+          provider: requestedProvider,
           apiKey: overrideApiKey,
           model: overrideModel,
           wasTruncated: parsed.wasTruncated,
@@ -488,7 +617,7 @@ export function createApp() {
               userEmail: req.user!.email,
               userRole: req.user!.role,
               action: 'ANALYZE_UPLOAD',
-              detail: `Analyzed ${parsed.fileType.toUpperCase()} document (${analysis.wordCount} words)`,
+              detail: `Analyzed ${parsed.extractionMethod === 'pdf-ocr' ? 'Scanned PDF (OCR)' : parsed.fileType.toUpperCase()} document (${analysis.wordCount} words)`,
               riskLevel: analysis.overallRiskLevel,
             },
             true
@@ -506,14 +635,16 @@ export function createApp() {
 
   app.post('/api/analyze/text', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { text, documentName, sampleId, provider, apiKey, model } = req.body as {
-        text?: string;
-        documentName?: string;
-        sampleId?: string;
-        provider?: LLMProviderName;
-        apiKey?: string;
-        model?: string;
-      };
+      const { text, documentName, sampleId, provider, apiKey, model, perspective: rawPerspective } =
+        req.body as {
+          text?: string;
+          documentName?: string;
+          sampleId?: string;
+          provider?: LLMProviderName;
+          apiKey?: string;
+          model?: string;
+          perspective?: AnalysisPerspective;
+        };
 
       let targetText = text ?? '';
       let targetName = documentName?.trim() || 'Pasted_Contract.txt';
@@ -546,6 +677,17 @@ export function createApp() {
         });
       }
 
+      const requestedProvider = normalizeRequestedProvider(provider);
+      const providerPolicy = isProviderAllowedForPlan(
+        requestedProvider,
+        creditCheck.billing.planId,
+        req.user!.role
+      );
+      if (!providerPolicy.allowed) {
+        return res.status(403).json({ error: providerPolicy.reason });
+      }
+
+      const perspective = parsePerspective(rawPerspective);
       const wasTruncated = normalized.length > 120_000;
       const boundedText = normalized.slice(0, 120_000);
 
@@ -555,7 +697,9 @@ export function createApp() {
         text: boundedText,
         documentName: targetName,
         fileType,
-        provider,
+        extractionMethod: fileType === 'sample' ? 'txt' : 'text',
+        perspective,
+        provider: requestedProvider,
         apiKey: apiKey?.trim(),
         model: model?.trim(),
         wasTruncated,

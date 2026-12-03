@@ -1,13 +1,17 @@
 import type {
   AdminOverview,
+  AnalysisHistoryRecord,
+  AnalysisHistorySummary,
+  AnalysisPerspective,
   AuthUser,
   BillingPlanId,
   BillingState,
   CheckoutInitResponse,
   ContractAnalysis,
+  ExtractedClause,
   LLMProviderName,
+  MissingClauseCheck,
   ProviderStatus,
-  SampleContract,
   VersionComparisonResult,
 } from '../../shared/types';
 
@@ -15,6 +19,16 @@ export interface AnalyzerCredentials {
   provider: LLMProviderName;
   apiKey?: string;
   model?: string;
+  perspective?: AnalysisPerspective;
+}
+
+export interface ClauseScreenResult {
+  perspective: AnalysisPerspective;
+  overallRiskScore: number;
+  overallRiskLevel: 'High' | 'Moderate' | 'Low';
+  executiveSummary: string;
+  clauses: ExtractedClause[];
+  missingClauses: MissingClauseCheck[];
 }
 
 const TOKEN_STORAGE_KEY = 'contractlens_session_token';
@@ -217,16 +231,7 @@ export async function confirmCheckoutPurchase(payload: {
   return parseJsonOrThrow<{ billing: BillingState; planId: 'pro-monthly' | 'agency-monthly' }>(res);
 }
 
-// --- Core Contract APIs ---
-
-export async function fetchSamples(): Promise<SampleContract[]> {
-  const res = await fetch('/api/samples', {
-    credentials: 'include',
-    headers: buildAuthHeaders(),
-  });
-  const data = await parseJsonOrThrow<{ samples: SampleContract[] }>(res);
-  return data.samples;
-}
+// --- Core Contract, Clause Screener & History APIs ---
 
 export async function fetchProviderStatus(): Promise<ProviderStatus> {
   const res = await fetch('/api/providers', {
@@ -234,6 +239,55 @@ export async function fetchProviderStatus(): Promise<ProviderStatus> {
     headers: buildAuthHeaders(),
   });
   return parseJsonOrThrow<ProviderStatus>(res);
+}
+
+export async function screenClause(
+  clauseText: string,
+  perspective: AnalysisPerspective
+): Promise<ClauseScreenResult> {
+  const res = await fetch('/api/clause/screen', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ clauseText, perspective }),
+  });
+  return parseJsonOrThrow<ClauseScreenResult>(res);
+}
+
+export async function fetchHistory(): Promise<AnalysisHistorySummary[]> {
+  const res = await fetch('/api/history', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  const data = await parseJsonOrThrow<{ history: AnalysisHistorySummary[] }>(res);
+  return data.history;
+}
+
+export async function fetchHistoryItem(id: string): Promise<AnalysisHistoryRecord> {
+  const res = await fetch(`/api/history/${encodeURIComponent(id)}`, {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  const data = await parseJsonOrThrow<{ item: AnalysisHistoryRecord }>(res);
+  return data.item;
+}
+
+export async function deleteHistoryItem(id: string): Promise<void> {
+  const res = await fetch(`/api/history/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  await parseJsonOrThrow<{ ok: boolean }>(res);
+}
+
+export async function clearHistory(): Promise<void> {
+  const res = await fetch('/api/history', {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  await parseJsonOrThrow<{ ok: boolean }>(res);
 }
 
 export async function analyzeUploadedFile(
@@ -252,6 +306,7 @@ export async function analyzeUploadedFile(
   const form = new FormData();
   form.append('file', file);
   form.append('provider', creds.provider);
+  if (creds.perspective) form.append('perspective', creds.perspective);
   if (creds.apiKey) form.append('apiKey', creds.apiKey);
   if (creds.model) form.append('model', creds.model);
 
@@ -275,6 +330,7 @@ export async function analyzeTextOrSample(
     body: JSON.stringify({
       ...payload,
       provider: creds.provider,
+      perspective: creds.perspective,
       apiKey: creds.apiKey,
       model: creds.model,
     }),

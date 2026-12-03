@@ -1,16 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-function resolveLocalStorePath(): string {
+function resolveLocalStorePath(fileName = 'contractlens-store.json'): string {
   if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
-    return '/tmp/contractlens-store.json';
+    return path.join('/tmp', fileName);
   }
-  return path.resolve(process.cwd(), '.data', 'contractlens-store.json');
+  return path.resolve(process.cwd(), '.data', fileName);
 }
 
-export function loadStoreSnapshot<T>(): T | null {
+export function loadStoreSnapshot<T>(fileName = 'contractlens-store.json'): T | null {
   try {
-    const filePath = resolveLocalStorePath();
+    const filePath = resolveLocalStorePath(fileName);
     if (!fs.existsSync(filePath)) return null;
     const raw = fs.readFileSync(filePath, 'utf8');
     return JSON.parse(raw) as T;
@@ -19,9 +19,9 @@ export function loadStoreSnapshot<T>(): T | null {
   }
 }
 
-export function saveStoreSnapshot(data: unknown): void {
+export function saveStoreSnapshot(data: unknown, fileName = 'contractlens-store.json'): void {
   try {
-    const filePath = resolveLocalStorePath();
+    const filePath = resolveLocalStorePath(fileName);
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });

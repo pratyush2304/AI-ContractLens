@@ -1,16 +1,16 @@
-import { ArrowRightLeft, FileUp, Sparkles, TrendingDown, TrendingUp } from 'lucide-react';
+import { ArrowRightLeft, FileUp, History, TrendingDown, TrendingUp } from 'lucide-react';
 import { useId, useState } from 'react';
-import type { SampleContract, VersionComparisonResult } from '../../shared/types';
-import { compareVersions } from '../api/client';
+import type { AnalysisHistorySummary, VersionComparisonResult } from '../../shared/types';
+import { compareVersions, fetchHistoryItem } from '../api/client';
 
 interface VersionCompareViewProps {
-  samples: SampleContract[];
+  history: AnalysisHistorySummary[];
   initialV1Text?: string;
   initialV1Name?: string;
 }
 
 export function VersionCompareView({
-  samples,
+  history,
   initialV1Text = '',
   initialV1Name = 'Version 1 (Original)',
 }: VersionCompareViewProps) {
@@ -30,16 +30,17 @@ export function VersionCompareView({
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<VersionComparisonResult | null>(null);
 
-  const loadSamplePair = () => {
-    const sampleWithV2 = samples.find((s) => s.v2Text);
-    if (!sampleWithV2) return;
-    setV1File(null);
-    setV2File(null);
-    setV1Name(`${sampleWithV2.fileName} (v1)`);
-    setV2Name(sampleWithV2.v2Title || 'Revised v2');
-    setV1Text(sampleWithV2.text);
-    setV2Text(sampleWithV2.v2Text || '');
+  const loadFromHistory = async (historyId: string) => {
+    if (!historyId) return;
     setError(null);
+    try {
+      const record = await fetchHistoryItem(historyId);
+      setV1File(null);
+      setV1Name(record.documentName);
+      setV1Text(record.analysis.rawTextPreview || '');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load file from history.');
+    }
   };
 
   const handleCompare = async (e: React.FormEvent) => {
@@ -72,13 +73,33 @@ export function VersionCompareView({
               Compare Contract Versions
             </h2>
             <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: '0.92rem' }}>
-              Upload two PDF/DOCX files or paste v1 and v2 text to spot silent edits and risk score changes.
+              Upload two PDF (including scanned PDF OCR), DOCX, or TXT files or paste v1 and v2 text to spot silent edits and risk score changes.
             </p>
           </div>
-          <button type="button" className="btn btn-sm" onClick={loadSamplePair}>
-            <Sparkles size={15} aria-hidden="true" />
-            Load Sample v1 → v2 Redline
-          </button>
+          {history.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <History size={15} aria-hidden="true" style={{ color: 'var(--ink-secondary)' }} />
+              <select
+                aria-label="Load Version 1 from Analyze File History"
+                className="field-select"
+                style={{ width: 'auto', minWidth: '14rem', padding: '0.45rem 0.75rem', fontSize: '0.8rem' }}
+                defaultValue=""
+                onChange={(e) => {
+                  void loadFromHistory(e.target.value);
+                  e.target.value = '';
+                }}
+              >
+                <option value="" disabled>
+                  Load Version 1 from History…
+                </option>
+                {history.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.documentName} ({item.overallRiskScore}/100)
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
 
         <form onSubmit={handleCompare}>

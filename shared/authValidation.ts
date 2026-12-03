@@ -55,6 +55,8 @@ const RESERVED_REGISTER_EMAIL_LOCALS = new Set([
   'webmaster',
 ]);
 
+export const ALLOWED_REGISTRATION_EMAIL_DOMAINS = new Set(['gmail.com', 'outlook.com']);
+
 export function validateAccountName(rawName: unknown): {
   ok: true;
   value: string;
@@ -150,7 +152,14 @@ export function validateAuthEmail(
   }
 
   if (!domainPart || !EMAIL_DOMAIN_RE.test(domainPart) || domainPart.length > 100) {
-    return { ok: false, error: 'Please enter a valid email domain (e.g. company.com).' };
+    return { ok: false, error: 'Please enter a valid email domain (e.g. name@gmail.com).' };
+  }
+
+  if (options.forRegistration && !ALLOWED_REGISTRATION_EMAIL_DOMAINS.has(domainPart)) {
+    return {
+      ok: false,
+      error: 'Only @gmail.com and @outlook.com email accounts are allowed to create an account.',
+    };
   }
 
   return { ok: true, value: cleaned };
