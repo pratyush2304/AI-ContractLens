@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import {
+  validateAccountName,
+  validateAuthEmail,
+  validatePasswordInput,
+} from '../../../shared/authValidation.js';
 import type { AuditLogEntry, AuthUser, BillingPlanId, UserRole } from '../../../shared/types.js';
 import { loadStoreSnapshot, saveStoreSnapshot } from './persistence.js';
 
@@ -97,11 +102,39 @@ function verifyToken(token: string): TokenPayload | null {
 }
 
 const usersByEmail = new Map<string, StoredUser>();
+const loginFailureTracker = new Map<string, { count: number; lockedUntil: number }>();
+const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_MS = 5 * 60 * 1000;
 const auditLogs: AuditLogEntry[] = [];
 let totalAnalysesCount = 0;
 let highRiskCount = 0;
 let initialized = false;
 let disablePersistence = false;
+
+function checkLoginLockout(email: string): void {
+  const rec = loginFailureTracker.get(email);
+  if (!rec) return;
+  if (rec.lockedUntil > Date.now()) {
+    const secs = Math.max(1, Math.ceil((rec.lockedUntil - Date.now()) / 1000));
+    throw new Error(`Too many failed sign-in attempts. Please wait ${secs} seconds and try again.`);
+  }
+  if (rec.lockedUntil > 0 && rec.lockedUntil <= Date.now()) {
+    loginFailureTracker.delete(email);
+  }
+}
+
+function recordFailedLogin(email: string): void {
+  const current = loginFailureTracker.get(email) ?? { count: 0, lockedUntil: 0 };
+  const nextCount = current.count + 1;
+  loginFailureTracker.set(email, {
+    count: nextCount,
+    lockedUntil: nextCount >= MAX_FAILED_LOGIN_ATTEMPTS ? Date.now() + LOGIN_LOCKOUT_MS : 0,
+  });
+}
+
+function clearFailedLogin(email: string): void {
+  loginFailureTracker.delete(email);
+}
 
 function persistAuthState(): void {
   if (disablePersistence) return;
@@ -209,23 +242,29 @@ export function recordAudit(
 }
 
 export function registerNewUser(
-  name: string,
-  email: string,
-  password: string
+  name: unknown,
+  email: unknown,
+  password: unknown
 ): { user: AuthUser; token: string } {
   seedDefaultUsers();
-  const cleanEmail = email.toLowerCase().trim();
-  const cleanName = name.trim();
 
-  if (cleanName.length < 2) {
-    throw new Error('Please enter your full name (at least 2 characters).');
+  const nameCheck = validateAccountName(name);
+  if (!nameCheck.ok) {
+    throw new Error(nameCheck.error);
   }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-    throw new Error('Please enter a valid email address.');
+  const emailCheck = validateAuthEmail(email, { forRegistration: true });
+  if (!emailCheck.ok) {
+    throw new Error(emailCheck.error);
   }
-  if (password.length < 6) {
-    throw new Error('Password must be at least 6 characters long.');
+  const passwordCheck = validatePasswordInput(password, { forRegistration: true });
+  if (!passwordCheck.ok) {
+    throw new Error(passwordCheck.error);
   }
+
+  const cleanName = nameCheck.value;
+  const cleanEmail = emailCheck.value;
+  const cleanPassword = passwordCheck.value;
+
   if (usersByEmail.has(cleanEmail)) {
     throw new Error('An account with that email already exists. Please sign in instead.');
   }
@@ -234,7 +273,7 @@ export function registerNewUser(
     id: `usr-${crypto.randomUUID().slice(0, 8)}`,
     name: cleanName,
     email: cleanEmail,
-    passwordHash: hashPassword(password),
+    passwordHash: hashPassword(cleanPassword),
     role: 'user',
     planId: 'pay-per-doc',
     creditsRemaining: 5,
@@ -261,19 +300,32 @@ export function registerNewUser(
 }
 
 export function authenticateUser(
-  email: string,
-  password: string
+  email: unknown,
+  password: unknown
 ): { user: AuthUser; token: string } {
   seedDefaultUsers();
-  const cleanEmail = email.toLowerCase().trim();
-  if (!cleanEmail || !password) {
-    throw new Error('Please enter both your email address and password.');
+
+  const emailCheck = validateAuthEmail(email, { forRegistration: false });
+  if (!emailCheck.ok) {
+    throw new Error(emailCheck.error);
+  }
+  const passwordCheck = validatePasswordInput(password, { forRegistration: false });
+  if (!passwordCheck.ok) {
+    throw new Error('Please enter a valid password (at least 6 characters).');
   }
 
+  const cleanEmail = emailCheck.value;
+  const cleanPassword = passwordCheck.value;
+
+  checkLoginLockout(cleanEmail);
+
   const stored = usersByEmail.get(cleanEmail);
-  if (!stored || !verifyPassword(password, stored.passwordHash)) {
+  if (!stored || !verifyPassword(cleanPassword, stored.passwordHash)) {
+    recordFailedLogin(cleanEmail);
     throw new Error('Invalid email or password.');
   }
+
+  clearFailedLogin(cleanEmail);
 
   const token = signToken({
     sub: stored.id,
@@ -295,19 +347,24 @@ export function authenticateUser(
 
 export function changeUserPassword(
   email: string,
-  currentPassword: string,
-  newPassword: string
+  currentPassword: unknown,
+  newPassword: unknown
 ): void {
   seedDefaultUsers();
   const cleanEmail = email.toLowerCase().trim();
   const stored = usersByEmail.get(cleanEmail);
-  if (!stored || !verifyPassword(currentPassword, stored.passwordHash)) {
+  if (
+    !stored ||
+    typeof currentPassword !== 'string' ||
+    !verifyPassword(currentPassword, stored.passwordHash)
+  ) {
     throw new Error('Current password is incorrect.');
   }
-  if (newPassword.length < 6) {
-    throw new Error('New password must be at least 6 characters long.');
+  const newCheck = validatePasswordInput(newPassword, { forRegistration: true });
+  if (!newCheck.ok) {
+    throw new Error(newCheck.error);
   }
-  stored.passwordHash = hashPassword(newPassword);
+  stored.passwordHash = hashPassword(newCheck.value);
   persistAuthState();
 }
 
@@ -386,24 +443,37 @@ export function attachUser(req: AuthenticatedRequest, _res: Response, next: Next
     return next();
   }
   const payload = verifyToken(token);
-  if (!payload) {
+  if (!payload || !payload.email) {
     return next();
   }
 
-  let stored = usersByEmail.get(payload.email);
-  // Stateless fallback across serverless cold starts for newly registered users
+  const emailCheck = validateAuthEmail(payload.email, { forRegistration: false });
+  if (!emailCheck.ok) {
+    return next();
+  }
+  const normalizedEmail = emailCheck.value;
+  const configuredAdminEmail = (
+    process.env.ADMIN_EMAIL?.trim() || 'admin@contractlens.ai'
+  ).toLowerCase();
+
+  let stored = usersByEmail.get(normalizedEmail);
+  // Stateless fallback across serverless cold starts for valid signed tokens
   if (!stored) {
+    const safeRole: UserRole = normalizedEmail === configuredAdminEmail ? 'admin' : 'user';
+    const nameCheck = validateAccountName(payload.name);
+    const safeName = nameCheck.ok ? nameCheck.value : normalizedEmail.split('@')[0];
+
     stored = {
-      id: payload.sub,
-      name: payload.name,
-      email: payload.email,
+      id: typeof payload.sub === 'string' && payload.sub.startsWith('usr-') ? payload.sub : `usr-${crypto.randomUUID().slice(0, 8)}`,
+      name: safeName,
+      email: normalizedEmail,
       passwordHash: '',
-      role: payload.role,
-      planId: payload.role === 'admin' ? 'agency-monthly' : 'pay-per-doc',
-      creditsRemaining: payload.role === 'admin' ? 999 : 5,
+      role: safeRole,
+      planId: safeRole === 'admin' ? 'agency-monthly' : 'pay-per-doc',
+      creditsRemaining: safeRole === 'admin' ? 999 : 5,
       createdAt: new Date().toISOString(),
     };
-    usersByEmail.set(payload.email, stored);
+    usersByEmail.set(normalizedEmail, stored);
   }
   req.user = toPublicUser(stored);
   next();
@@ -443,7 +513,11 @@ export function updateUserCreditsByAdmin(
   if (!target) {
     throw new Error('User not found.');
   }
-  if (typeof updates.creditsRemaining === 'number' && updates.creditsRemaining >= 0) {
+  if (
+    typeof updates.creditsRemaining === 'number' &&
+    Number.isFinite(updates.creditsRemaining) &&
+    updates.creditsRemaining >= 0
+  ) {
     target.creditsRemaining = Math.floor(updates.creditsRemaining);
   }
   if (updates.planId && ['pay-per-doc', 'pro-monthly', 'agency-monthly'].includes(updates.planId)) {
@@ -483,6 +557,7 @@ export function resetAuthForTests(): void {
   disablePersistence = true;
   initialized = false;
   usersByEmail.clear();
+  loginFailureTracker.clear();
   auditLogs.length = 0;
   totalAnalysesCount = 0;
   highRiskCount = 0;

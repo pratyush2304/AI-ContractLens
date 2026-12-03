@@ -251,3 +251,106 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
     assert.equal(confirmedAgency.billing.creditsRemaining, 999);
   });
 });
+
+test('Authentication and authorization reject unusual usernames, block privilege escalation, and protect admin routes', async () => {
+  await withServer(async (baseUrl) => {
+    // Reject unauthenticated access to protected routes
+    const unauthAnalyze = await fetch(`${baseUrl}/api/analyze/text`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sampleId: 'saas-vendor' }),
+    });
+    assert.equal(unauthAnalyze.status, 401);
+
+    const unauthAdmin = await fetch(`${baseUrl}/api/admin/overview`);
+    assert.equal(unauthAdmin.status, 401);
+
+    // Reject unusual display names & usernames on registration
+    const badRegistrations = [
+      { name: 'user_123', email: 'jordan@company.com', password: 'Password123' },
+      { name: '<script>alert(1)</script>', email: 'jordan@company.com', password: 'Password123' },
+      { name: 'admin', email: 'jordan@company.com', password: 'Password123' },
+      { name: 'Aaaaa', email: 'jordan@company.com', password: 'Password123' },
+      { name: 'Jordan Taylor', email: '123456@company.com', password: 'Password123' },
+      { name: 'Jordan Taylor', email: 'admin@company.com', password: 'Password123' },
+      { name: 'Jordan Taylor', email: 'a@b.c', password: 'Password123' },
+    ];
+
+    for (const payload of badRegistrations) {
+      const res = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(res.status, 400);
+    }
+
+    // Reject unusual email usernames on sign-in
+    const badLogins = ['12345@company.com', '!!@company.com', 'not-an-email', 'a@b.c'];
+    for (const badEmail of badLogins) {
+      const res = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: badEmail, password: 'Password123' }),
+      });
+      assert.equal(res.status, 400);
+    }
+
+    // Attempting to inject role: 'admin' during registration must never escalate privilege
+    const escalationRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: "Jordan O'Connor",
+        email: 'jordan.oconnor@company.com',
+        password: 'Password123',
+        role: 'admin',
+      }),
+    });
+    assert.equal(escalationRes.status, 201);
+    const escalationData = (await escalationRes.json()) as {
+      user: { role: string };
+      token: string;
+    };
+    assert.equal(escalationData.user.role, 'user');
+
+    // Standard user must be blocked (403) from admin endpoints
+    const forbiddenOverview = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${escalationData.token}` },
+    });
+    assert.equal(forbiddenOverview.status, 403);
+
+    const forbiddenCredits = await fetch(`${baseUrl}/api/admin/users/credits`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${escalationData.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ userId: 'usr-admin-1', creditsRemaining: 999 }),
+    });
+    assert.equal(forbiddenCredits.status, 403);
+
+    // Tampered token must be rejected
+    const tampered = `${escalationData.token.slice(0, -3)}xxx`;
+    const tamperedBilling = await fetch(`${baseUrl}/api/billing`, {
+      headers: { Authorization: `Bearer ${tampered}` },
+    });
+    assert.equal(tamperedBilling.status, 401);
+
+    // Repeated wrong logins trigger 429 rate lockout
+    for (let i = 0; i < 5; i += 1) {
+      const failRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'jordan.oconnor@company.com', password: 'WrongPassword1' }),
+      });
+      assert.equal(failRes.status, 401);
+    }
+    const lockedRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'jordan.oconnor@company.com', password: 'Password123' }),
+    });
+    assert.equal(lockedRes.status, 429);
+  });
+});

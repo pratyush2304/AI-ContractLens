@@ -1,5 +1,10 @@
 import { AlertCircle, Eye, EyeOff, KeyRound, Lock, ShieldCheck, UserPlus } from 'lucide-react';
 import { lazy, Suspense, useId, useState } from 'react';
+import {
+  validateAccountName,
+  validateAuthEmail,
+  validatePasswordInput,
+} from '../../shared/authValidation';
 import type { AuthUser, BillingState } from '../../shared/types';
 import { loginUser, registerUser } from '../api/client';
 
@@ -36,23 +41,34 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     e.preventDefault();
     setError(null);
 
-    const trimmedEmail = email.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      setError('Please enter a valid email address.');
+    const emailCheck = validateAuthEmail(email, { forRegistration: mode === 'register' });
+    if (!emailCheck.ok) {
+      setError(emailCheck.error);
       return;
     }
 
+    let cleanName = '';
     if (mode === 'register') {
-      if (name.trim().length < 2) {
-        setError('Please enter your full name (at least 2 characters).');
+      const nameCheck = validateAccountName(name);
+      if (!nameCheck.ok) {
+        setError(nameCheck.error);
         return;
       }
-      if (password.length < 6) {
-        setError('Password must be at least 6 characters long.');
+      cleanName = nameCheck.value;
+
+      const pwdCheck = validatePasswordInput(password, { forRegistration: true });
+      if (!pwdCheck.ok) {
+        setError(pwdCheck.error);
         return;
       }
       if (password !== confirmPassword) {
         setError('Passwords do not match. Please re-enter your password.');
+        return;
+      }
+    } else {
+      const pwdCheck = validatePasswordInput(password, { forRegistration: false });
+      if (!pwdCheck.ok) {
+        setError('Please enter a valid password (at least 6 characters).');
         return;
       }
     }
@@ -61,8 +77,8 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     try {
       const res =
         mode === 'login'
-          ? await loginUser({ email: trimmedEmail, password })
-          : await registerUser({ name: name.trim(), email: trimmedEmail, password });
+          ? await loginUser({ email: emailCheck.value, password })
+          : await registerUser({ name: cleanName, email: emailCheck.value, password });
       onAuthenticated(res.user, res.billing);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
@@ -123,6 +139,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                 onChange={(e) => setName(e.target.value)}
                 required
                 minLength={2}
+                maxLength={60}
                 placeholder="Jordan Taylor"
               />
             </div>

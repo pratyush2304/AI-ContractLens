@@ -170,12 +170,12 @@ export function createApp() {
 
   app.post('/api/auth/register', (req: Request, res: Response) => {
     try {
-      const { name, email, password } = req.body as {
-        name?: string;
-        email?: string;
-        password?: string;
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        name?: unknown;
+        email?: unknown;
+        password?: unknown;
       };
-      const { user, token } = registerNewUser(name ?? '', email ?? '', password ?? '');
+      const { user, token } = registerNewUser(body.name ?? '', body.email ?? '', body.password ?? '');
       setSessionCookie(res, req, token);
       const billing = getBillingState(user.email, user.role === 'admin');
       return res.status(201).json({ user, token, billing });
@@ -188,14 +188,22 @@ export function createApp() {
 
   app.post('/api/auth/login', (req: Request, res: Response) => {
     try {
-      const { email, password } = req.body as { email?: string; password?: string };
-      const { user, token } = authenticateUser(email ?? '', password ?? '');
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        email?: unknown;
+        password?: unknown;
+      };
+      const { user, token } = authenticateUser(body.email ?? '', body.password ?? '');
       setSessionCookie(res, req, token);
       const billing = getBillingState(user.email, user.role === 'admin');
       return res.json({ user, token, billing });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Sign in failed.';
-      return res.status(401).json({ error: message });
+      const status = message.includes('Too many failed')
+        ? 429
+        : message.includes('Unusual email') || message.includes('Please enter a valid')
+        ? 400
+        : 401;
+      return res.status(status).json({ error: message });
     }
   });
 
