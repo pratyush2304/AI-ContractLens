@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import test from 'node:test';
 import { getProviderPolicyForPlan } from '../../shared/providerPolicy.js';
@@ -8,13 +9,23 @@ import { resetAuthForTests } from '../src/services/authStore.js';
 import { resetBillingForTests } from '../src/services/billingStore.js';
 import { analyzeContractHeuristically } from '../src/services/heuristicAnalyzer.js';
 import { resetHistoryForTests } from '../src/services/historyStore.js';
+import { resetRateLimitsForTests } from '../src/services/rateLimiter.js';
 import { compareContractVersions } from '../src/services/versionComparer.js';
 
+const TEST_ADMIN_EMAIL = 'admin.test@contractlens.ai';
+const TEST_ADMIN_PASSWORD = 'TestAdminStrong#2026';
+
 async function withServer<T>(fn: (baseUrl: string) => Promise<T>): Promise<T> {
+  const prevAdminEmail = process.env.ADMIN_EMAIL;
+  const prevAdminPassword = process.env.ADMIN_PASSWORD;
+  process.env.ADMIN_EMAIL = TEST_ADMIN_EMAIL;
+  process.env.ADMIN_PASSWORD = TEST_ADMIN_PASSWORD;
+
   resetBillingForTests();
   resetAuthForTests();
   resetHistoryForTests();
   resetAnalysisCacheForTests();
+  resetRateLimitsForTests();
   const app = createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -25,6 +36,10 @@ async function withServer<T>(fn: (baseUrl: string) => Promise<T>): Promise<T> {
     return await fn(baseUrl);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    if (prevAdminEmail === undefined) delete process.env.ADMIN_EMAIL;
+    else process.env.ADMIN_EMAIL = prevAdminEmail;
+    if (prevAdminPassword === undefined) delete process.env.ADMIN_PASSWORD;
+    else process.env.ADMIN_PASSWORD = prevAdminPassword;
   }
 }
 
@@ -182,7 +197,21 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
     });
     assert.equal(regRes.status, 201);
     const regData = (await regRes.json()) as { user: { id: string; role: string }; token: string };
-    const userHeaders = { Authorization: `Bearer ${regData.token}` };
+    let userHeaders = { Authorization: `Bearer ${regData.token}` };
+
+    // Anti-enumeration: registering existing email returns 400 without confirming existence
+    const dupRegRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Taylor Designer',
+        email: 'taylor.designer@gmail.com',
+        password: 'Password123',
+      }),
+    });
+    assert.equal(dupRegRes.status, 400);
+    const dupBody = (await dupRegRes.json()) as { error: string };
+    assert.ok(!/already exists/i.test(dupBody.error));
 
     // P0: Fake PDF (HTML/text renamed to .pdf) must fail magic-byte check AND preserve all 5 credits
     const fakePdfForm = new FormData();
@@ -287,8 +316,8 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        email: process.env.ADMIN_EMAIL || 'admin@contractlens.ai',
-        password: process.env.ADMIN_PASSWORD || 'Admin@2026',
+        email: TEST_ADMIN_EMAIL,
+        password: TEST_ADMIN_PASSWORD,
       }),
     });
     assert.equal(adminLoginRes.status, 200);
@@ -306,7 +335,7 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
     });
     assert.equal(planSelectRes.status, 404);
 
-    // Login & change-password flow
+    // Password change invalidates the previous token (session revocation!)
     const changePwdRes = await fetch(`${baseUrl}/api/auth/change-password`, {
       method: 'POST',
       headers: { ...userHeaders, 'Content-Type': 'application/json' },
@@ -314,12 +343,17 @@ test('Security, magic-byte validation, atomic credits, deduplication, auth, and 
     });
     assert.equal(changePwdRes.status, 200);
 
+    const staleTokenBilling = await fetch(`${baseUrl}/api/billing`, { headers: userHeaders });
+    assert.equal(staleTokenBilling.status, 401);
+
     const reloginRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: 'taylor.designer@gmail.com', password: 'NewPassword456' }),
     });
     assert.equal(reloginRes.status, 200);
+    const reloginData = (await reloginRes.json()) as { token: string };
+    userHeaders = { Authorization: `Bearer ${reloginData.token}` };
 
     // Purchase checkout flow for the 2 paid credit tiers (Pro +30 credits & Agency Unlimited)
     const createProRes = await fetch(`${baseUrl}/api/billing/checkout/create`, {
@@ -645,5 +679,182 @@ test('Provider tier locks, Analyze File History, Instant Clause Screener, and Sc
       await fetch(`${baseUrl}/api/history`, { headers: headers1 })
     ).json()) as { history: unknown[] };
     assert.equal(histAfterDelete.history.length, 0);
+  });
+});
+
+test('Pre-deployment security: fail-closed AUTH_SECRET, CSRF protection, logout revocation, atomic parallel credits, Stripe webhook, CORS, and headers', async () => {
+  // 1. Fail closed when NODE_ENV=production without valid >= 32-char AUTH_SECRET
+  const prevEnv = process.env.NODE_ENV;
+  const prevSecret = process.env.AUTH_SECRET;
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.AUTH_SECRET;
+    assert.throws(() => createApp(), /AUTH_SECRET/i);
+
+    process.env.AUTH_SECRET = 'too-short';
+    assert.throws(() => createApp(), /AUTH_SECRET/i);
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+    if (prevSecret === undefined) delete process.env.AUTH_SECRET;
+    else process.env.AUTH_SECRET = prevSecret;
+  }
+
+  await withServer(async (baseUrl) => {
+    // 2. Security headers + Strict CORS (does not reflect arbitrary untrusted origins)
+    const corsCheck = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://evil-attacker.example' },
+    });
+    assert.equal(corsCheck.status, 200);
+    assert.equal(corsCheck.headers.get('access-control-allow-origin'), null);
+    assert.equal(corsCheck.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(corsCheck.headers.get('x-frame-options'), 'DENY');
+    assert.ok(corsCheck.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"));
+
+    // 3. Register user via cookies + extract cl_session & cl_csrf
+    const signupRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Avery Security',
+        email: 'avery.security@gmail.com',
+        password: 'Password123',
+      }),
+    });
+    assert.equal(signupRes.status, 201);
+    const { token } = (await signupRes.json()) as { token: string };
+
+    const rawSetCookies = signupRes.headers.getSetCookie();
+    const sessionPair = rawSetCookies
+      .find((c) => c.startsWith('cl_session='))
+      ?.split(';')[0] || '';
+    const csrfPair = rawSetCookies.find((c) => c.startsWith('cl_csrf='))?.split(';')[0] || '';
+    const csrfValue = decodeURIComponent(csrfPair.split('=')[1] || '');
+    assert.ok(sessionPair.includes('cl_session='));
+    assert.ok(csrfValue.length >= 24);
+    assert.ok(rawSetCookies.some((c) => c.includes('HttpOnly') && c.includes('SameSite=Lax')));
+
+    // Cookie-authenticated POST without CSRF token must fail (403)
+    const noCsrfRes = await fetch(`${baseUrl}/api/clause/screen`, {
+      method: 'POST',
+      headers: {
+        Cookie: `${sessionPair}; ${csrfPair}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ clauseText: 'Vendor waives all caps on consequential damages under this MSA.' }),
+    });
+    assert.equal(noCsrfRes.status, 403);
+
+    // Cookie-authenticated POST with matching X-CSRF-Token succeeds (200)
+    const withCsrfRes = await fetch(`${baseUrl}/api/clause/screen`, {
+      method: 'POST',
+      headers: {
+        Cookie: `${sessionPair}; ${csrfPair}`,
+        'X-CSRF-Token': csrfValue,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ clauseText: 'Vendor waives all caps on consequential damages under this MSA.' }),
+    });
+    assert.equal(withCsrfRes.status, 200);
+
+    // 4. Atomic parallel credit enforcement when 1 credit remains
+    const adminLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: TEST_ADMIN_EMAIL, password: TEST_ADMIN_PASSWORD }),
+    });
+    const adminToken = ((await adminLogin.json()) as { token: string }).token;
+    const overview = (await (
+      await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json()) as { users: { id: string; email: string }[] };
+    const averyUser = overview.users.find((u) => u.email === 'avery.security@gmail.com');
+    assert.ok(averyUser);
+
+    await fetch(`${baseUrl}/api/admin/users/credits`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ userId: averyUser.id, creditsRemaining: 1 }),
+    });
+
+    // Launch two distinct analyses concurrently with 1 credit remaining -> exactly 1 succeeds (200), 1 rejected (402)
+    const [p1, p2] = await Promise.all([
+      fetch(`${baseUrl}/api/analyze/text`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: 'Parallel Test Contract One: Payment is due within Net 60 days from invoice receipt.',
+          documentName: 'Parallel_1.txt',
+        }),
+      }),
+      fetch(`${baseUrl}/api/analyze/text`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: 'Parallel Test Contract Two: Auto renewal every 24 months unless cancelled 120 days prior.',
+          documentName: 'Parallel_2.txt',
+        }),
+      }),
+    ]);
+    const statuses = [p1.status, p2.status].sort();
+    assert.deepEqual(statuses, [200, 402]);
+
+    // 5. Stripe Webhook signature verification (HMAC-SHA256)
+    process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_secret_contractlens_2026';
+    const webhookBody = JSON.stringify({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_test_webhook_123',
+          payment_status: 'paid',
+          customer_email: 'avery.security@gmail.com',
+          metadata: {
+            planId: 'pro-monthly',
+            userEmail: 'avery.security@gmail.com',
+          },
+        },
+      },
+    });
+    const ts = Math.floor(Date.now() / 1000);
+    const sigHex = crypto
+      .createHmac('sha256', process.env.STRIPE_WEBHOOK_SECRET)
+      .update(`${ts}.${webhookBody}`, 'utf8')
+      .digest('hex');
+
+    const badWebhookRes = await fetch(`${baseUrl}/api/billing/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=deadbeef` },
+      body: webhookBody,
+    });
+    assert.equal(badWebhookRes.status, 400);
+
+    const goodWebhookRes = await fetch(`${baseUrl}/api/billing/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${sigHex}` },
+      body: webhookBody,
+    });
+    assert.equal(goodWebhookRes.status, 200);
+
+    const afterWebhookBilling = (await (
+      await fetch(`${baseUrl}/api/billing`, { headers: { Authorization: `Bearer ${token}` } })
+    ).json()) as { planId: string; creditsRemaining: number };
+    assert.equal(afterWebhookBilling.planId, 'pro-monthly');
+    assert.equal(afterWebhookBilling.creditsRemaining, 30);
+
+    // 6. Logout revokes active session immediately
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const afterLogoutBilling = await fetch(`${baseUrl}/api/billing`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(afterLogoutBilling.status, 401);
   });
 });

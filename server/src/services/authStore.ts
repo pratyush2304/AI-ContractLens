@@ -16,49 +16,86 @@ interface StoredUser {
   role: UserRole;
   planId: BillingPlanId;
   creditsRemaining: number;
+  tokenVersion: number;
   createdAt: string;
 }
 
 interface TokenPayload {
+  jti: string;
   sub: string;
   email: string;
   name: string;
   role: UserRole;
+  tv: number;
   exp: number;
 }
 
 interface PersistedAuthData {
   users: StoredUser[];
   auditLogs: AuditLogEntry[];
+  revokedTokens: { jti: string; exp: number }[];
   totalAnalysesCount: number;
   highRiskCount: number;
 }
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
+  authTokenPayload?: TokenPayload;
 }
 
 const COOKIE_NAME = 'cl_session';
-const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CSRF_COOKIE_NAME = 'cl_csrf';
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const SCRYPT_PARAMS: crypto.ScryptOptions = { N: 16384, r: 8, p: 1 };
+
+const WEAK_SECRET_VALUES = new Set([
+  'contractlens-dev-signing-secret-2026',
+  'change-this-to-a-long-random-secret-in-production',
+  'secret',
+  'changeme',
+  'default',
+]);
+
+// Runtime ephemeral fallback ONLY used outside NODE_ENV=production when AUTH_SECRET is unset
+let ephemeralDevSecret: string | null = null;
+
+export function assertProductionSecurityConfig(): void {
+  if (process.env.NODE_ENV !== 'production') return;
+  const secret = process.env.AUTH_SECRET?.trim() || '';
+  if (!secret || secret.length < 32 || WEAK_SECRET_VALUES.has(secret.toLowerCase())) {
+    throw new Error(
+      'FATAL: AUTH_SECRET environment variable must be set to at least 32 non-placeholder characters when NODE_ENV=production.'
+    );
+  }
+}
 
 function getAuthSecret(): string {
-  return (
-    process.env.AUTH_SECRET?.trim() ||
-    process.env.ADMIN_PASSWORD?.trim() ||
-    'contractlens-dev-signing-secret-2026'
-  );
+  const configured = process.env.AUTH_SECRET?.trim() || '';
+  if (process.env.NODE_ENV === 'production') {
+    assertProductionSecurityConfig();
+    return configured;
+  }
+  if (configured.length >= 16 && !WEAK_SECRET_VALUES.has(configured.toLowerCase())) {
+    return configured;
+  }
+  if (!ephemeralDevSecret) {
+    ephemeralDevSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralDevSecret;
 }
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64, SCRYPT_PARAMS).toString('hex');
   return `${salt}:${hash}`;
 }
+
+const DUMMY_PASSWORD_HASH = hashPassword(`dummy-${crypto.randomBytes(12).toString('hex')}`);
 
 function verifyPassword(password: string, stored: string): boolean {
   const [salt, originalHex] = stored.split(':');
   if (!salt || !originalHex) return false;
-  const candidate = crypto.scryptSync(password, salt, 64);
+  const candidate = crypto.scryptSync(password, salt, 64, SCRYPT_PARAMS);
   const original = Buffer.from(originalHex, 'hex');
   if (candidate.length !== original.length) return false;
   return crypto.timingSafeEqual(candidate, original);
@@ -95,6 +132,9 @@ function verifyToken(token: string): TokenPayload | null {
     if (!parsed || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
       return null;
     }
+    if (typeof parsed.jti !== 'string' || revokedTokens.has(parsed.jti)) {
+      return null;
+    }
     return parsed;
   } catch {
     return null;
@@ -102,6 +142,7 @@ function verifyToken(token: string): TokenPayload | null {
 }
 
 const usersByEmail = new Map<string, StoredUser>();
+const revokedTokens = new Map<string, number>();
 const loginFailureTracker = new Map<string, { count: number; lockedUntil: number }>();
 const MAX_FAILED_LOGIN_ATTEMPTS = 5;
 const LOGIN_LOCKOUT_MS = 5 * 60 * 1000;
@@ -110,6 +151,19 @@ let totalAnalysesCount = 0;
 let highRiskCount = 0;
 let initialized = false;
 let disablePersistence = false;
+
+function pruneRevokedTokens(): void {
+  const now = Date.now();
+  for (const [jti, exp] of revokedTokens.entries()) {
+    if (exp <= now) revokedTokens.delete(jti);
+  }
+}
+
+function revokeTokenById(jti: string, exp: number): void {
+  pruneRevokedTokens();
+  revokedTokens.set(jti, exp);
+  persistAuthState();
+}
 
 function checkLoginLockout(email: string): void {
   const rec = loginFailureTracker.get(email);
@@ -138,9 +192,11 @@ function clearFailedLogin(email: string): void {
 
 function persistAuthState(): void {
   if (disablePersistence) return;
+  pruneRevokedTokens();
   saveStoreSnapshot({
     users: Array.from(usersByEmail.values()),
     auditLogs: auditLogs.slice(0, 50),
+    revokedTokens: Array.from(revokedTokens.entries()).map(([jti, exp]) => ({ jti, exp })),
     totalAnalysesCount,
     highRiskCount,
   } satisfies PersistedAuthData);
@@ -150,11 +206,27 @@ function seedDefaultUsers(): void {
   if (initialized) return;
   initialized = true;
 
+  if (process.env.NODE_ENV === 'production') {
+    assertProductionSecurityConfig();
+  }
+
   if (!disablePersistence) {
     const snapshot = loadStoreSnapshot<PersistedAuthData>();
     if (snapshot && Array.isArray(snapshot.users)) {
       for (const u of snapshot.users) {
-        if (u?.email) usersByEmail.set(u.email.toLowerCase().trim(), u);
+        if (u?.email) {
+          usersByEmail.set(u.email.toLowerCase().trim(), {
+            ...u,
+            tokenVersion: typeof u.tokenVersion === 'number' ? u.tokenVersion : 1,
+          });
+        }
+      }
+      if (Array.isArray(snapshot.revokedTokens)) {
+        for (const r of snapshot.revokedTokens) {
+          if (r?.jti && typeof r.exp === 'number' && r.exp > Date.now()) {
+            revokedTokens.set(r.jti, r.exp);
+          }
+        }
       }
       if (Array.isArray(snapshot.auditLogs)) {
         auditLogs.push(...snapshot.auditLogs.slice(0, 50));
@@ -168,45 +240,37 @@ function seedDefaultUsers(): void {
     }
   }
 
-  const adminEmail = (process.env.ADMIN_EMAIL?.trim() || 'admin@contractlens.ai').toLowerCase();
-  const adminPassword = process.env.ADMIN_PASSWORD?.trim() || 'Admin@2026';
-  if (process.env.NODE_ENV === 'production' && !process.env.ADMIN_PASSWORD?.trim()) {
-    console.warn(
-      '[ContractLens AI] Security warning: Set ADMIN_EMAIL, ADMIN_PASSWORD, and AUTH_SECRET in production environment variables.'
-    );
-  }
+  // Only bootstrap admin when ADMIN_EMAIL and ADMIN_PASSWORD are explicitly configured via environment.
+  // Never seed a hardcoded default admin password into production.
+  const envAdminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+  const envAdminPassword = process.env.ADMIN_PASSWORD?.trim();
 
-  // Always keep admin account synced with current environment credentials
-  const existingAdmin = usersByEmail.get(adminEmail);
-  usersByEmail.set(adminEmail, {
-    id: existingAdmin?.id || 'usr-admin-1',
-    name: existingAdmin?.name || 'ContractLens Admin',
-    email: adminEmail,
-    passwordHash: hashPassword(adminPassword),
-    role: 'admin',
-    planId: 'agency-monthly',
-    creditsRemaining: 999,
-    createdAt: existingAdmin?.createdAt || new Date().toISOString(),
-  });
-
-  if (process.env.NODE_ENV !== 'production' || process.env.DEMO_USER_PASSWORD?.trim()) {
-    const demoEmail = (process.env.DEMO_USER_EMAIL?.trim() || 'demo@contractlens.ai').toLowerCase();
-    const demoPassword = process.env.DEMO_USER_PASSWORD?.trim() || 'Demo@2026';
-    if (!usersByEmail.has(demoEmail)) {
-      usersByEmail.set(demoEmail, {
-        id: 'usr-demo-1',
-        name: 'Alex Freelancer',
-        email: demoEmail,
-        passwordHash: hashPassword(demoPassword),
-        role: 'user',
-        planId: 'pay-per-doc',
-        creditsRemaining: 5,
-        createdAt: new Date().toISOString(),
-      });
-    }
+  if (envAdminEmail && envAdminPassword) {
+    const existingAdmin = usersByEmail.get(envAdminEmail);
+    usersByEmail.set(envAdminEmail, {
+      id: existingAdmin?.id || 'usr-admin-1',
+      name: existingAdmin?.name || 'ContractLens Admin',
+      email: envAdminEmail,
+      passwordHash: hashPassword(envAdminPassword),
+      role: 'admin',
+      planId: 'agency-monthly',
+      creditsRemaining: 999,
+      tokenVersion: existingAdmin?.tokenVersion ?? 1,
+      createdAt: existingAdmin?.createdAt || new Date().toISOString(),
+    });
   }
 
   persistAuthState();
+}
+
+export function resetInitializedStateForReload(): void {
+  initialized = false;
+  usersByEmail.clear();
+  revokedTokens.clear();
+  auditLogs.length = 0;
+  totalAnalysesCount = 0;
+  highRiskCount = 0;
+  seedDefaultUsers();
 }
 
 function toPublicUser(u: StoredUser): AuthUser {
@@ -265,8 +329,12 @@ export function registerNewUser(
   const cleanEmail = emailCheck.value;
   const cleanPassword = passwordCheck.value;
 
+  // Anti-enumeration: equalize CPU cost and avoid disclosing whether the email already exists
   if (usersByEmail.has(cleanEmail)) {
-    throw new Error('An account with that email already exists. Please sign in instead.');
+    hashPassword(cleanPassword);
+    throw new Error(
+      'Unable to complete account creation with those details. Please review your input or sign in if you already have an account.'
+    );
   }
 
   const stored: StoredUser = {
@@ -277,15 +345,18 @@ export function registerNewUser(
     role: 'user',
     planId: 'pay-per-doc',
     creditsRemaining: 5,
+    tokenVersion: 1,
     createdAt: new Date().toISOString(),
   };
   usersByEmail.set(cleanEmail, stored);
 
   const token = signToken({
+    jti: crypto.randomUUID(),
     sub: stored.id,
     email: stored.email,
     name: stored.name,
     role: stored.role,
+    tv: stored.tokenVersion,
     exp: Date.now() + TOKEN_TTL_MS,
   });
 
@@ -320,7 +391,12 @@ export function authenticateUser(
   checkLoginLockout(cleanEmail);
 
   const stored = usersByEmail.get(cleanEmail);
-  if (!stored || !verifyPassword(cleanPassword, stored.passwordHash)) {
+  if (!stored) {
+    verifyPassword(cleanPassword, DUMMY_PASSWORD_HASH);
+    recordFailedLogin(cleanEmail);
+    throw new Error('Invalid email or password.');
+  }
+  if (!verifyPassword(cleanPassword, stored.passwordHash)) {
     recordFailedLogin(cleanEmail);
     throw new Error('Invalid email or password.');
   }
@@ -328,10 +404,12 @@ export function authenticateUser(
   clearFailedLogin(cleanEmail);
 
   const token = signToken({
+    jti: crypto.randomUUID(),
     sub: stored.id,
     email: stored.email,
     name: stored.name,
     role: stored.role,
+    tv: stored.tokenVersion,
     exp: Date.now() + TOKEN_TTL_MS,
   });
 
@@ -348,7 +426,8 @@ export function authenticateUser(
 export function changeUserPassword(
   email: string,
   currentPassword: unknown,
-  newPassword: unknown
+  newPassword: unknown,
+  currentTokenPayload?: TokenPayload
 ): void {
   seedDefaultUsers();
   const cleanEmail = email.toLowerCase().trim();
@@ -365,6 +444,11 @@ export function changeUserPassword(
     throw new Error(newCheck.error);
   }
   stored.passwordHash = hashPassword(newCheck.value);
+  // Invalidate every active session for this account across all devices
+  stored.tokenVersion = (stored.tokenVersion ?? 1) + 1;
+  if (currentTokenPayload?.jti) {
+    revokedTokens.set(currentTokenPayload.jti, currentTokenPayload.exp);
+  }
   persistAuthState();
 }
 
@@ -408,24 +492,135 @@ export function getCookieValue(req: Request, name: string): string | null {
   return null;
 }
 
-export function setSessionCookie(res: Response, req: Request, token: string): void {
+function isCookieSecureContext(req: Request): boolean {
   const protoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-  const isHttps = req.secure || protoHeader === 'https';
+  if (req.secure || protoHeader === 'https') return true;
+  if (process.env.NODE_ENV === 'production') {
+    const host = (req.hostname || '').toLowerCase();
+    return host !== 'localhost' && host !== '127.0.0.1';
+  }
+  return false;
+}
+
+export function ensureCsrfCookie(res: Response, req: Request): string {
+  const existing = getCookieValue(req, CSRF_COOKIE_NAME);
+  if (existing && existing.length >= 24) {
+    return existing;
+  }
+  const csrfToken = crypto.randomBytes(24).toString('hex');
+  const isSecure = isCookieSecureContext(req);
   const parts = [
+    `${CSRF_COOKIE_NAME}=${encodeURIComponent(csrfToken)}`,
+    'Path=/',
+    'SameSite=Lax',
+    `Max-Age=${Math.floor(TOKEN_TTL_MS / 1000)}`,
+  ];
+  if (isSecure) {
+    parts.push('Secure');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+  return csrfToken;
+}
+
+export function setSessionCookie(res: Response, req: Request, token: string): void {
+  const isSecure = isCookieSecureContext(req);
+  const csrfToken = crypto.randomBytes(24).toString('hex');
+  const maxAge = Math.floor(TOKEN_TTL_MS / 1000);
+
+  const sessionParts = [
     `${COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
-    `Max-Age=${Math.floor(TOKEN_TTL_MS / 1000)}`,
+    `Max-Age=${maxAge}`,
   ];
-  if (isHttps) {
-    parts.push('Secure');
+  const csrfParts = [
+    `${CSRF_COOKIE_NAME}=${encodeURIComponent(csrfToken)}`,
+    'Path=/',
+    'SameSite=Lax',
+    `Max-Age=${maxAge}`,
+  ];
+  if (isSecure) {
+    sessionParts.push('Secure');
+    csrfParts.push('Secure');
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
+
+  res.setHeader('Set-Cookie', [sessionParts.join('; '), csrfParts.join('; ')]);
 }
 
 export function clearSessionCookie(res: Response): void {
-  res.setHeader('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+  res.setHeader('Set-Cookie', [
+    `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+    `${CSRF_COOKIE_NAME}=; Path=/; SameSite=Lax; Max-Age=0`,
+  ]);
+}
+
+export function revokeRequestSession(req: AuthenticatedRequest, res: Response): void {
+  const token = extractToken(req);
+  if (token) {
+    const payload = verifyToken(token);
+    if (payload?.jti) {
+      revokeTokenById(payload.jti, payload.exp);
+    }
+  }
+  clearSessionCookie(res);
+}
+
+/**
+ * Enforces Double-Submit Cookie CSRF protection on state-changing requests
+ * that rely on cookies (and validates same-origin headers on auth POSTs).
+ */
+export function verifyCsrfProtection(
+  allowedOrigins: Set<string>
+): (req: Request, res: Response, next: NextFunction) => void {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      return next();
+    }
+    // Stripe webhooks authenticate via HMAC Stripe-Signature header
+    if (req.path === '/api/billing/webhook') {
+      return next();
+    }
+
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (originHeader) {
+      const host = req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
+      const forwardedHost = req.headers['x-forwarded-host']
+        ? `${String(req.headers['x-forwarded-proto'] || req.protocol).split(',')[0].trim()}://${String(req.headers['x-forwarded-host']).split(',')[0].trim()}`
+        : '';
+      const isTrustedOrigin =
+        originHeader === host ||
+        (forwardedHost && originHeader === forwardedHost) ||
+        allowedOrigins.has(originHeader);
+      if (!isTrustedOrigin) {
+        res.status(403).json({ error: 'Cross-site state-changing request rejected.' });
+        return;
+      }
+    }
+
+    const hasSessionCookie = Boolean(getCookieValue(req, COOKIE_NAME));
+    const hasBearerHeader = Boolean(
+      typeof req.headers.authorization === 'string' &&
+        req.headers.authorization.startsWith('Bearer ')
+    );
+
+    // Cookie-authenticated mutations must provide matching X-CSRF-Token matching cl_csrf cookie
+    if (hasSessionCookie && !hasBearerHeader) {
+      const csrfCookie = getCookieValue(req, CSRF_COOKIE_NAME) || '';
+      const csrfHeader = String(req.headers['x-csrf-token'] || '');
+      const a = Buffer.from(csrfCookie);
+      const b = Buffer.from(csrfHeader);
+      if (a.length < 16 || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        res.status(403).json({
+          error: 'Invalid or missing CSRF token. Refresh the page and try again.',
+        });
+        return;
+      }
+    }
+
+    next();
+  };
 }
 
 function extractToken(req: Request): string | null {
@@ -452,29 +647,36 @@ export function attachUser(req: AuthenticatedRequest, _res: Response, next: Next
     return next();
   }
   const normalizedEmail = emailCheck.value;
-  const configuredAdminEmail = (
-    process.env.ADMIN_EMAIL?.trim() || 'admin@contractlens.ai'
-  ).toLowerCase();
+  const configuredAdminEmail = (process.env.ADMIN_EMAIL?.trim() || '').toLowerCase();
 
   let stored = usersByEmail.get(normalizedEmail);
-  // Stateless fallback across serverless cold starts for valid signed tokens
-  if (!stored) {
-    const safeRole: UserRole = normalizedEmail === configuredAdminEmail ? 'admin' : 'user';
+  if (stored) {
+    if ((stored.tokenVersion ?? 1) !== payload.tv) {
+      return next(); // Session invalidated by password change
+    }
+  } else {
+    const safeRole: UserRole =
+      configuredAdminEmail && normalizedEmail === configuredAdminEmail ? 'admin' : 'user';
     const nameCheck = validateAccountName(payload.name);
     const safeName = nameCheck.ok ? nameCheck.value : normalizedEmail.split('@')[0];
 
     stored = {
-      id: typeof payload.sub === 'string' && payload.sub.startsWith('usr-') ? payload.sub : `usr-${crypto.randomUUID().slice(0, 8)}`,
+      id:
+        typeof payload.sub === 'string' && payload.sub.startsWith('usr-')
+          ? payload.sub
+          : `usr-${crypto.randomUUID().slice(0, 8)}`,
       name: safeName,
       email: normalizedEmail,
       passwordHash: '',
       role: safeRole,
       planId: safeRole === 'admin' ? 'agency-monthly' : 'pay-per-doc',
       creditsRemaining: safeRole === 'admin' ? 999 : 5,
+      tokenVersion: typeof payload.tv === 'number' ? payload.tv : 1,
       createdAt: new Date().toISOString(),
     };
     usersByEmail.set(normalizedEmail, stored);
   }
+  req.authTokenPayload = payload;
   req.user = toPublicUser(stored);
   next();
 }
@@ -557,6 +759,7 @@ export function resetAuthForTests(): void {
   disablePersistence = true;
   initialized = false;
   usersByEmail.clear();
+  revokedTokens.clear();
   loginFailureTracker.clear();
   auditLogs.length = 0;
   totalAnalysesCount = 0;

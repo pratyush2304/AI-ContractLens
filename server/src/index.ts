@@ -15,29 +15,34 @@ import type {
 import { isProviderAllowedForPlan } from '../../shared/providerPolicy.js';
 import { SAMPLE_CONTRACTS } from './data/sampleContracts.js';
 import {
+  assertProductionSecurityConfig,
   attachUser,
   authenticateUser,
   changeUserPassword,
   clearSessionCookie,
+  ensureCsrfCookie,
   getAdminMetrics,
   getAllUsersForAdmin,
   recordAudit,
   registerNewUser,
   requireAdmin,
   requireAuth,
+  revokeRequestSession,
   setSessionCookie,
   updateUserCreditsByAdmin,
+  verifyCsrfProtection,
   type AuthenticatedRequest,
 } from './services/authStore.js';
 import {
   completeSandboxOrder,
-  consumeAnalysisCredit,
   createSandboxCheckoutOrder,
   getBillingState,
-  hasAnalysisCredit,
   PAID_PLAN_CATALOG,
   redeemPurchaseForUser,
+  refundReservedAnalysisCredit,
+  reserveAnalysisCredit,
   setExactBillingForUser,
+  verifyStripeWebhookSignature,
   type PaidPlanId,
 } from './services/billingStore.js';
 import { normalizeContractText, parseUploadedContract } from './services/documentParser.js';
@@ -50,6 +55,8 @@ import {
   saveAnalysisToHistory,
 } from './services/historyStore.js';
 import { analyzeContract, getProviderStatus } from './services/llmAnalyzer.js';
+import { hydrateRemoteStore, isDurablePersistenceConfigured } from './services/persistence.js';
+import { createIpRateLimitMiddleware } from './services/rateLimiter.js';
 import { compareContractVersions } from './services/versionComparer.js';
 
 const upload = multer({
@@ -120,7 +127,6 @@ async function runDeduplicatedAnalysis(params: {
   extractionMethod: ExtractionMethod;
   perspective: AnalysisPerspective;
   provider?: LLMProviderName;
-  apiKey?: string;
   model?: string;
   wasTruncated?: boolean;
 }) {
@@ -134,7 +140,8 @@ async function runDeduplicatedAnalysis(params: {
 
   const cached = analysisCache.get(dedupKey);
   if (cached && cached.expiresAt > Date.now()) {
-    const billing = getBillingState(params.userEmail, params.isAdmin);
+    // Refund the pre-reserved credit since this duplicate cached hit is served free
+    const billing = refundReservedAnalysisCredit(params.userEmail, params.isAdmin);
     return {
       analysis: { ...cached.analysis, deduplicated: true },
       billing,
@@ -148,7 +155,6 @@ async function runDeduplicatedAnalysis(params: {
   if (!promise) {
     promise = analyzeContract(params.text, params.documentName, params.fileType, {
       preferredProvider: params.provider,
-      overrideApiKey: params.apiKey,
       overrideModel: params.model,
       wasTruncated: params.wasTruncated,
     }).then((res) => ({
@@ -167,14 +173,18 @@ async function runDeduplicatedAnalysis(params: {
         if (oldestKey) analysisCache.delete(oldestKey);
       }
       analysisCache.set(dedupKey, { analysis, expiresAt: Date.now() + CACHE_TTL_MS });
-      const consumed = consumeAnalysisCredit(params.userEmail, params.isAdmin);
       saveAnalysisToHistory(params.userEmail, analysis);
-      return { analysis, billing: consumed.billing, wasCached: false };
+      return {
+        analysis,
+        billing: getBillingState(params.userEmail, params.isAdmin),
+        wasCached: false,
+      };
     }
 
+    const billing = refundReservedAnalysisCredit(params.userEmail, params.isAdmin);
     return {
       analysis: { ...analysis, deduplicated: true },
-      billing: getBillingState(params.userEmail, params.isAdmin),
+      billing,
       wasCached: true,
     };
   } finally {
@@ -189,15 +199,183 @@ export function resetAnalysisCacheForTests(): void {
   inFlightAnalyses.clear();
 }
 
+function buildAllowedOrigins(): Set<string> {
+  const set = new Set<string>();
+  const envList = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const origin of envList) {
+    set.add(origin);
+  }
+  if (process.env.VERCEL_URL) {
+    set.add(`https://${process.env.VERCEL_URL.trim()}`);
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    set.add('http://localhost:5173');
+    set.add('http://127.0.0.1:5173');
+    set.add('http://localhost:3001');
+    set.add('http://127.0.0.1:3001');
+  } else {
+    // Allow local standalone npm start access explicitly when running on localhost
+    set.add('http://localhost:3001');
+    set.add('http://127.0.0.1:3001');
+  }
+  return set;
+}
+
 export function createApp() {
+  assertProductionSecurityConfig();
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(cors({ origin: true, credentials: true }));
+
+  const allowedOrigins = buildAllowedOrigins();
+
+  // Security headers across both Express and Vercel routes
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (req.secure || process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+
+  // Strict CORS allowlist (never reflect arbitrary untrusted origins with credentials)
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin) {
+          return callback(null, true);
+        }
+        if (allowedOrigins.has(origin)) {
+          return callback(null, true);
+        }
+        return callback(null, false);
+      },
+      credentials: true,
+    })
+  );
+
+  // Lazy one-time serverless KV hydration if UPSTASH_REDIS_REST_URL / KV_REST_API_URL is configured
+  let hydrationPromise: Promise<void> | null = null;
+  app.use((_req: Request, _res: Response, next: NextFunction) => {
+    if (!hydrationPromise) {
+      hydrationPromise = hydrateRemoteStore([
+        'contractlens-store.json',
+        'contractlens-billing.json',
+        'contractlens-history.json',
+      ]);
+    }
+    hydrationPromise.then(() => next(), () => next());
+  });
+
+  // Stripe Webhook (raw body required BEFORE express.json for HMAC signature verification)
+  app.post(
+    '/api/billing/webhook',
+    express.raw({ type: 'application/json', limit: '512kb' }),
+    (req: Request, res: Response) => {
+      try {
+        const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim() || '';
+        if (!webhookSecret) {
+          return res.status(400).json({ error: 'Stripe webhook secret is not configured.' });
+        }
+        const sigHeader = String(req.headers['stripe-signature'] || '');
+        const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
+        if (!verifyStripeWebhookSignature(rawBody, sigHeader, webhookSecret)) {
+          return res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
+        }
+
+        const event = JSON.parse(rawBody.toString('utf8')) as {
+          type?: string;
+          data?: {
+            object?: {
+              id?: string;
+              payment_status?: string;
+              customer_email?: string;
+              metadata?: { planId?: string; userEmail?: string };
+            };
+          };
+        };
+
+        if (event.type === 'checkout.session.completed') {
+          const session = event.data?.object;
+          const metaPlan = session?.metadata?.planId;
+          const userEmail = (session?.metadata?.userEmail || session?.customer_email || '').trim();
+          if (
+            session?.id &&
+            session.payment_status === 'paid' &&
+            userEmail &&
+            (metaPlan === 'pro-monthly' || metaPlan === 'agency-monthly')
+          ) {
+            try {
+              redeemPurchaseForUser(userEmail, metaPlan, `stripe_${session.id}`);
+              recordAudit({
+                userEmail,
+                userRole: 'user',
+                action: 'PURCHASE_PLAN',
+                detail: `Confirmed ${PAID_PLAN_CATALOG[metaPlan].name} via Stripe webhook`,
+              });
+            } catch {
+              // Ignore idempotent duplicate webhook deliveries gracefully
+            }
+          }
+        }
+        return res.json({ received: true });
+      } catch {
+        return res.status(400).json({ error: 'Invalid webhook payload.' });
+      }
+    }
+  );
+
   app.use(express.json({ limit: '2mb' }));
   app.use(attachUser);
+  app.use(verifyCsrfProtection(allowedOrigins));
+
+  const loginRateLimit = createIpRateLimitMiddleware({
+    namespace: 'auth-login',
+    maxRequests: 15,
+    windowMs: 15 * 60 * 1000,
+    message: 'Too many sign-in attempts from this network. Please wait before trying again.',
+  });
+
+  const registerRateLimit = createIpRateLimitMiddleware({
+    namespace: 'auth-register',
+    maxRequests: 10,
+    windowMs: 15 * 60 * 1000,
+    message: 'Too many account creation attempts from this network. Please wait before trying again.',
+  });
+
+  const aiRateLimit = createIpRateLimitMiddleware({
+    namespace: 'ai-analyze',
+    maxRequests: 25,
+    windowMs: 15 * 60 * 1000,
+    keyFn: (req) => (req as AuthenticatedRequest).user?.email || req.ip || 'unknown',
+    message: 'Analysis rate limit reached. Please wait a moment before analyzing more contracts.',
+  });
+
+  const utilityAiRateLimit = createIpRateLimitMiddleware({
+    namespace: 'ai-utility',
+    maxRequests: 40,
+    windowMs: 15 * 60 * 1000,
+    keyFn: (req) => (req as AuthenticatedRequest).user?.email || req.ip || 'unknown',
+    message: 'Screening/comparison rate limit reached. Please wait a moment and retry.',
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, service: 'contractlens-ai', timestamp: new Date().toISOString() });
+    res.json({
+      ok: true,
+      service: 'contractlens-ai',
+      durablePersistence: isDurablePersistenceConfigured(),
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // --- Auth Endpoints ---
@@ -209,10 +387,11 @@ export function createApp() {
   });
 
   app.get('/api/auth/me', (req: AuthenticatedRequest, res: Response) => {
+    ensureCsrfCookie(res, req);
     res.json({ user: req.user ?? null });
   });
 
-  app.post('/api/auth/register', (req: Request, res: Response) => {
+  app.post('/api/auth/register', registerRateLimit, (req: Request, res: Response) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
         name?: unknown;
@@ -225,12 +404,11 @@ export function createApp() {
       return res.status(201).json({ user, token, billing });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Registration failed.';
-      const status = message.includes('already exists') ? 409 : 400;
-      return res.status(status).json({ error: message });
+      return res.status(400).json({ error: message });
     }
   });
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', loginRateLimit, (req: Request, res: Response) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
         email?: unknown;
@@ -257,16 +435,22 @@ export function createApp() {
         currentPassword?: string;
         newPassword?: string;
       };
-      changeUserPassword(req.user!.email, currentPassword ?? '', newPassword ?? '');
-      return res.json({ ok: true });
+      changeUserPassword(
+        req.user!.email,
+        currentPassword ?? '',
+        newPassword ?? '',
+        req.authTokenPayload
+      );
+      clearSessionCookie(res);
+      return res.json({ ok: true, reauthRequired: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unable to update password.';
       return res.status(400).json({ error: message });
     }
   });
 
-  app.post('/api/auth/logout', (_req: Request, res: Response) => {
-    clearSessionCookie(res);
+  app.post('/api/auth/logout', (req: AuthenticatedRequest, res: Response) => {
+    revokeRequestSession(req, res);
     res.json({ ok: true });
   });
 
@@ -515,7 +699,7 @@ export function createApp() {
 
   // --- Instant Single-Clause Risk Screener (replaces sample contracts) ---
 
-  app.post('/api/clause/screen', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/clause/screen', requireAuth, utilityAiRateLimit, (req: AuthenticatedRequest, res: Response) => {
     try {
       const { clauseText, perspective: rawPerspective } = req.body as {
         clauseText?: unknown;
@@ -556,8 +740,12 @@ export function createApp() {
   app.post(
     '/api/analyze/upload',
     requireAuth,
+    aiRateLimit,
     upload.single('file'),
     async (req: AuthenticatedRequest, res: Response) => {
+      const isAdmin = req.user!.role === 'admin';
+      let reserved = false;
+
       try {
         if (!req.file) {
           return res
@@ -565,25 +753,26 @@ export function createApp() {
             .json({ error: 'No contract file provided. Upload a PDF (text or scanned), DOCX, or TXT file.' });
         }
 
-        const isAdmin = req.user!.role === 'admin';
-        const creditCheck = hasAnalysisCredit(req.user!.email, isAdmin);
-        if (!creditCheck.allowed) {
-          return res.status(402).json({
-            error:
-              'No document credits remaining. Purchase the Pro Credit Pack or Agency Unlimited plan to continue.',
-            billing: creditCheck.billing,
-          });
-        }
-
+        const currentBilling = getBillingState(req.user!.email, isAdmin);
         const requestedProvider = normalizeRequestedProvider(req.body?.provider);
         const providerPolicy = isProviderAllowedForPlan(
           requestedProvider,
-          creditCheck.billing.planId,
+          currentBilling.planId,
           req.user!.role
         );
         if (!providerPolicy.allowed) {
           return res.status(403).json({ error: providerPolicy.reason });
         }
+
+        const creditReservation = reserveAnalysisCredit(req.user!.email, isAdmin);
+        if (!creditReservation.allowed) {
+          return res.status(402).json({
+            error:
+              'No document credits remaining. Purchase the Pro Credit Pack or Agency Unlimited plan to continue.',
+            billing: creditReservation.billing,
+          });
+        }
+        reserved = creditReservation.reservedCredit;
 
         const parsed = await parseUploadedContract(
           req.file.buffer,
@@ -592,8 +781,6 @@ export function createApp() {
         );
 
         const perspective = parsePerspective(req.body?.perspective);
-        const overrideApiKey =
-          typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : undefined;
         const overrideModel =
           typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
 
@@ -606,10 +793,10 @@ export function createApp() {
           extractionMethod: parsed.extractionMethod,
           perspective,
           provider: requestedProvider,
-          apiKey: overrideApiKey,
           model: overrideModel,
           wasTruncated: parsed.wasTruncated,
         });
+        reserved = false;
 
         if (!wasCached) {
           recordAudit(
@@ -626,6 +813,9 @@ export function createApp() {
 
         return res.json({ analysis, billing });
       } catch (error) {
+        if (reserved) {
+          refundReservedAnalysisCredit(req.user!.email, isAdmin);
+        }
         const message =
           error instanceof Error ? error.message : 'Failed to analyze uploaded contract.';
         return res.status(400).json({ error: message });
@@ -633,15 +823,17 @@ export function createApp() {
     }
   );
 
-  app.post('/api/analyze/text', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/analyze/text', requireAuth, aiRateLimit, async (req: AuthenticatedRequest, res: Response) => {
+    const isAdmin = req.user!.role === 'admin';
+    let reserved = false;
+
     try {
-      const { text, documentName, sampleId, provider, apiKey, model, perspective: rawPerspective } =
+      const { text, documentName, sampleId, provider, model, perspective: rawPerspective } =
         req.body as {
           text?: string;
           documentName?: string;
           sampleId?: string;
           provider?: LLMProviderName;
-          apiKey?: string;
           model?: string;
           perspective?: AnalysisPerspective;
         };
@@ -667,25 +859,26 @@ export function createApp() {
           .json({ error: 'Please provide at least 40 characters of contract text.' });
       }
 
-      const isAdmin = req.user!.role === 'admin';
-      const creditCheck = hasAnalysisCredit(req.user!.email, isAdmin);
-      if (!creditCheck.allowed) {
-        return res.status(402).json({
-          error:
-            'No document credits remaining. Purchase the Pro Credit Pack or Agency Unlimited plan to continue.',
-          billing: creditCheck.billing,
-        });
-      }
-
+      const currentBilling = getBillingState(req.user!.email, isAdmin);
       const requestedProvider = normalizeRequestedProvider(provider);
       const providerPolicy = isProviderAllowedForPlan(
         requestedProvider,
-        creditCheck.billing.planId,
+        currentBilling.planId,
         req.user!.role
       );
       if (!providerPolicy.allowed) {
         return res.status(403).json({ error: providerPolicy.reason });
       }
+
+      const creditReservation = reserveAnalysisCredit(req.user!.email, isAdmin);
+      if (!creditReservation.allowed) {
+        return res.status(402).json({
+          error:
+            'No document credits remaining. Purchase the Pro Credit Pack or Agency Unlimited plan to continue.',
+          billing: creditReservation.billing,
+        });
+      }
+      reserved = creditReservation.reservedCredit;
 
       const perspective = parsePerspective(rawPerspective);
       const wasTruncated = normalized.length > 120_000;
@@ -700,10 +893,10 @@ export function createApp() {
         extractionMethod: fileType === 'sample' ? 'txt' : 'text',
         perspective,
         provider: requestedProvider,
-        apiKey: apiKey?.trim(),
         model: model?.trim(),
         wasTruncated,
       });
+      reserved = false;
 
       if (!wasCached) {
         recordAudit(
@@ -720,6 +913,9 @@ export function createApp() {
 
       return res.json({ analysis, billing });
     } catch (error) {
+      if (reserved) {
+        refundReservedAnalysisCredit(req.user!.email, isAdmin);
+      }
       const message = error instanceof Error ? error.message : 'Failed to analyze contract text.';
       return res.status(400).json({ error: message });
     }
@@ -728,6 +924,7 @@ export function createApp() {
   app.post(
     '/api/compare',
     requireAuth,
+    utilityAiRateLimit,
     upload.fields([
       { name: 'v1File', maxCount: 1 },
       { name: 'v2File', maxCount: 1 },
@@ -798,12 +995,14 @@ export function createApp() {
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) return next(err);
     if (req.path.startsWith('/api')) {
+      if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({ error: 'File exceeds the 10 MB upload limit.' });
+      }
+      const isProd = process.env.NODE_ENV === 'production';
       const message =
-        err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE'
-          ? 'File exceeds the 10 MB upload limit.'
-          : err instanceof Error
+        !isProd && err instanceof Error
           ? err.message
-          : 'Unexpected server error.';
+          : 'Unable to process request. Please check your input and try again.';
       return res.status(400).json({ error: message });
     }
     return next(err);

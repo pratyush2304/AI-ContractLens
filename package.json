@@ -14,7 +14,7 @@
   "dependencies": {
     "@tesseract.js-data/eng": "^1.0.0",
     "cors": "^2.8.5",
-    "diff": "^7.0.0",
+    "diff": "^9.0.0",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "lucide-react": "^0.475.0",
@@ -24,11 +24,10 @@
     "react-dom": "^19.0.0",
     "tesseract.js": "^7.0.0",
     "three": "^0.187.0",
-    "unpdf": "^0.12.1"
+    "unpdf": "^2.2.3"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
-    "@types/diff": "^7.0.0",
     "@types/express": "^5.0.0",
     "@types/multer": "^1.4.12",
     "@types/react": "^19.0.8",

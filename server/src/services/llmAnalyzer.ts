@@ -9,9 +9,22 @@ import {
 
 export interface AnalyzerOptions {
   preferredProvider?: LLMProviderName;
-  overrideApiKey?: string;
   overrideModel?: string;
   wasTruncated?: boolean;
+}
+
+const VALID_MODEL_NAME_RE = /^[a-zA-Z0-9._:-]{2,64}$/;
+
+function sanitizeModelOverride(raw: string | undefined, fallback: string): string {
+  const cleaned = raw?.trim() || '';
+  return VALID_MODEL_NAME_RE.test(cleaned) ? cleaned : fallback;
+}
+
+function sanitizeDisplayText(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  return input
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069\u200B-\u200F\uFEFF]/g, '')
+    .trim();
 }
 
 const LLM_TIMEOUT_MS = 15_000;
@@ -143,31 +156,31 @@ export async function analyzeContract(
 
   try {
     if (chosen === 'openai') {
-      const apiKey = options.overrideApiKey || process.env.OPENAI_API_KEY;
+      const apiKey = process.env.OPENAI_API_KEY?.trim();
       if (!apiKey) {
         return analyzeContractHeuristically(text, documentName, fileType, Boolean(options.wasTruncated));
       }
-      const model = options.overrideModel || process.env.OPENAI_MODEL || 'gpt-4o-mini';
+      const model = sanitizeModelOverride(options.overrideModel, process.env.OPENAI_MODEL || 'gpt-4o-mini');
       const parsed = await callOpenAI(apiKey, model, trimmedContract);
       return hydrateAnalysis(parsed, text, documentName, fileType, 'openai', model, wasTruncated);
     }
 
     if (chosen === 'gemini') {
-      const apiKey = options.overrideApiKey || process.env.GEMINI_API_KEY;
+      const apiKey = process.env.GEMINI_API_KEY?.trim();
       if (!apiKey) {
         return analyzeContractHeuristically(text, documentName, fileType, Boolean(options.wasTruncated));
       }
-      const model = options.overrideModel || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+      const model = sanitizeModelOverride(options.overrideModel, process.env.GEMINI_MODEL || 'gemini-2.5-flash');
       const parsed = await callGemini(apiKey, model, trimmedContract);
       return hydrateAnalysis(parsed, text, documentName, fileType, 'gemini', model, wasTruncated);
     }
 
     if (chosen === 'anthropic') {
-      const apiKey = options.overrideApiKey || process.env.ANTHROPIC_API_KEY;
+      const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
       if (!apiKey) {
         return analyzeContractHeuristically(text, documentName, fileType, Boolean(options.wasTruncated));
       }
-      const model = options.overrideModel || process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-latest';
+      const model = sanitizeModelOverride(options.overrideModel, process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-latest');
       const parsed = await callAnthropic(apiKey, model, trimmedContract);
       return hydrateAnalysis(parsed, text, documentName, fileType, 'anthropic', model, wasTruncated);
     }
@@ -292,20 +305,22 @@ function hydrateAnalysis(
 
   const llmClauses: ExtractedClause[] = Array.isArray(raw.clauses)
     ? raw.clauses.map((c, idx) => {
-        const excerpt = typeof c.excerpt === 'string' ? c.excerpt : '';
+        const excerpt = sanitizeDisplayText(c.excerpt);
         const verified = verifyCitationInText(excerpt, text);
+        const whyText = sanitizeDisplayText(c.whyItMatters);
+        const negotiationText = sanitizeDisplayText(c.suggestedNegotiation);
         return {
-          id: c.id || `llm-clause-${idx + 1}`,
-          title: c.title || 'Extracted Clause',
+          id: sanitizeDisplayText(c.id) || `llm-clause-${idx + 1}`,
+          title: sanitizeDisplayText(c.title) || 'Extracted Clause',
           category: c.category || 'General',
           severity: c.severity || 'medium',
           excerpt: excerpt || 'No direct excerpt supplied by model.',
           citationVerified: verified,
-          plainEnglish: c.plainEnglish || '',
+          plainEnglish: sanitizeDisplayText(c.plainEnglish),
           whyItMatters: verified
-            ? c.whyItMatters || ''
-            : `${c.whyItMatters || ''} (Note: Excerpt could not be matched verbatim in source text—verify directly in original document.)`.trim(),
-          suggestedNegotiation: c.suggestedNegotiation,
+            ? whyText
+            : `${whyText} (Note: Excerpt could not be matched verbatim in source text—verify directly in original document.)`.trim(),
+          suggestedNegotiation: negotiationText || undefined,
         };
       })
     : [];
@@ -340,10 +355,12 @@ function hydrateAnalysis(
     overallRiskScore,
     overallRiskLevel,
     scoreBreakdown,
-    executiveSummary: raw.executiveSummary || deterministic.executiveSummary,
+    executiveSummary: sanitizeDisplayText(raw.executiveSummary) || deterministic.executiveSummary,
     parties:
-      Array.isArray(raw.parties) && raw.parties.length > 0 ? raw.parties : deterministic.parties,
-    governingLaw: raw.governingLaw || deterministic.governingLaw,
+      Array.isArray(raw.parties) && raw.parties.length > 0
+        ? raw.parties.map(sanitizeDisplayText).filter(Boolean)
+        : deterministic.parties,
+    governingLaw: sanitizeDisplayText(raw.governingLaw) || deterministic.governingLaw,
     clauses: finalClauses,
     missingClauses,
     deadlines:

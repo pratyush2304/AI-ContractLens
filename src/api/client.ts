@@ -17,7 +17,6 @@ import type {
 
 export interface AnalyzerCredentials {
   provider: LLMProviderName;
-  apiKey?: string;
   model?: string;
   perspective?: AnalysisPerspective;
 }
@@ -31,30 +30,39 @@ export interface ClauseScreenResult {
   missingClauses: MissingClauseCheck[];
 }
 
-const TOKEN_STORAGE_KEY = 'contractlens_session_token';
-
-export function getStoredToken(): string | null {
+function purgeLegacyLocalStorageToken(): void {
   try {
-    return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+    window.localStorage.removeItem('contractlens_session_token');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function readCsrfCookie(): string | null {
+  try {
+    const chunks = document.cookie.split(';');
+    for (const chunk of chunks) {
+      const [rawKey, ...rest] = chunk.trim().split('=');
+      if (rawKey === 'cl_csrf') {
+        return decodeURIComponent(rest.join('='));
+      }
+    }
   } catch {
     return null;
   }
+  return null;
 }
 
-export function setStoredToken(token: string | null): void {
-  try {
-    if (token) window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
-    else window.localStorage.removeItem(TOKEN_STORAGE_KEY);
-  } catch {
-    // Ignore storage restriction errors
-  }
-}
-
-function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+function buildRequestHeaders(
+  extra?: Record<string, string>,
+  includeCsrf = false
+): Record<string, string> {
   const headers: Record<string, string> = { ...(extra || {}) };
-  const token = getStoredToken();
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  if (includeCsrf) {
+    const csrf = readCsrfCookie();
+    if (csrf) {
+      headers['X-CSRF-Token'] = csrf;
+    }
   }
   return headers;
 }
@@ -109,7 +117,7 @@ export async function fetchAuthProviders(): Promise<{
 }> {
   const res = await fetch('/api/auth/providers', {
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(),
   });
   return parseJsonOrThrow<{
     stripeEnabled: boolean;
@@ -117,46 +125,39 @@ export async function fetchAuthProviders(): Promise<{
 }
 
 export async function fetchCurrentUser(): Promise<{ user: AuthUser | null }> {
+  purgeLegacyLocalStorageToken();
   const res = await fetch('/api/auth/me', {
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(),
   });
-  const data = await parseJsonOrThrow<{ user: AuthUser | null }>(res);
-  if (!data.user) {
-    setStoredToken(null);
-  }
-  return data;
+  return parseJsonOrThrow<{ user: AuthUser | null }>(res);
 }
 
 export async function loginUser(payload: {
   email: string;
   password: string;
-}): Promise<{ user: AuthUser; token: string; billing: BillingState }> {
+}): Promise<{ user: AuthUser; billing: BillingState }> {
   const res = await fetch('/api/auth/login', {
     method: 'POST',
     credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: buildRequestHeaders({ 'Content-Type': 'application/json' }, true),
     body: JSON.stringify(payload),
   });
-  const data = await parseJsonOrThrow<{ user: AuthUser; token: string; billing: BillingState }>(res);
-  setStoredToken(data.token);
-  return data;
+  return parseJsonOrThrow<{ user: AuthUser; billing: BillingState }>(res);
 }
 
 export async function registerUser(payload: {
   name: string;
   email: string;
   password: string;
-}): Promise<{ user: AuthUser; token: string; billing: BillingState }> {
+}): Promise<{ user: AuthUser; billing: BillingState }> {
   const res = await fetch('/api/auth/register', {
     method: 'POST',
     credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: buildRequestHeaders({ 'Content-Type': 'application/json' }, true),
     body: JSON.stringify(payload),
   });
-  const data = await parseJsonOrThrow<{ user: AuthUser; token: string; billing: BillingState }>(res);
-  setStoredToken(data.token);
-  return data;
+  return parseJsonOrThrow<{ user: AuthUser; billing: BillingState }>(res);
 }
 
 export async function logoutUser(): Promise<void> {
@@ -164,10 +165,10 @@ export async function logoutUser(): Promise<void> {
     await fetch('/api/auth/logout', {
       method: 'POST',
       credentials: 'include',
-      headers: buildAuthHeaders(),
+      headers: buildRequestHeaders(undefined, true),
     });
   } finally {
-    setStoredToken(null);
+    purgeLegacyLocalStorageToken();
   }
 }
 
@@ -176,7 +177,7 @@ export async function logoutUser(): Promise<void> {
 export async function fetchAdminOverview(): Promise<AdminOverview> {
   const res = await fetch('/api/admin/overview', {
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(),
   });
   return parseJsonOrThrow<AdminOverview>(res);
 }
@@ -189,7 +190,7 @@ export async function adminUpdateUserCredits(payload: {
   const res = await fetch('/api/admin/users/credits', {
     method: 'POST',
     credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: buildRequestHeaders({ 'Content-Type': 'application/json' }, true),
     body: JSON.stringify(payload),
   });
   return parseJsonOrThrow<{ user: AuthUser }>(res);
@@ -200,7 +201,7 @@ export async function adminUpdateUserCredits(payload: {
 export async function fetchBillingState(): Promise<BillingState> {
   const res = await fetch('/api/billing', {
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(),
   });
   return parseJsonOrThrow<BillingState>(res);
 }
@@ -211,7 +212,7 @@ export async function createCheckoutSession(
   const res = await fetch('/api/billing/checkout/create', {
     method: 'POST',
     credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: buildRequestHeaders({ 'Content-Type': 'application/json' }, true),
     body: JSON.stringify({ planId }),
   });
   return parseJsonOrThrow<CheckoutInitResponse>(res);
@@ -225,7 +226,7 @@ export async function confirmCheckoutPurchase(payload: {
   const res = await fetch('/api/billing/checkout/confirm', {
     method: 'POST',
     credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: buildRequestHeaders({ 'Content-Type': 'application/json' }, true),
     body: JSON.stringify(payload),
   });
   return parseJsonOrThrow<{ billing: BillingState; planId: 'pro-monthly' | 'agency-monthly' }>(res);
@@ -236,7 +237,7 @@ export async function confirmCheckoutPurchase(payload: {
 export async function fetchProviderStatus(): Promise<ProviderStatus> {
   const res = await fetch('/api/providers', {
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(),
   });
   return parseJsonOrThrow<ProviderStatus>(res);
 }
@@ -248,7 +249,7 @@ export async function screenClause(
   const res = await fetch('/api/clause/screen', {
     method: 'POST',
     credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: buildRequestHeaders({ 'Content-Type': 'application/json' }, true),
     body: JSON.stringify({ clauseText, perspective }),
   });
   return parseJsonOrThrow<ClauseScreenResult>(res);
@@ -257,7 +258,7 @@ export async function screenClause(
 export async function fetchHistory(): Promise<AnalysisHistorySummary[]> {
   const res = await fetch('/api/history', {
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(),
   });
   const data = await parseJsonOrThrow<{ history: AnalysisHistorySummary[] }>(res);
   return data.history;
@@ -266,7 +267,7 @@ export async function fetchHistory(): Promise<AnalysisHistorySummary[]> {
 export async function fetchHistoryItem(id: string): Promise<AnalysisHistoryRecord> {
   const res = await fetch(`/api/history/${encodeURIComponent(id)}`, {
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(),
   });
   const data = await parseJsonOrThrow<{ item: AnalysisHistoryRecord }>(res);
   return data.item;
@@ -276,7 +277,7 @@ export async function deleteHistoryItem(id: string): Promise<void> {
   const res = await fetch(`/api/history/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(undefined, true),
   });
   await parseJsonOrThrow<{ ok: boolean }>(res);
 }
@@ -285,7 +286,7 @@ export async function clearHistory(): Promise<void> {
   const res = await fetch('/api/history', {
     method: 'DELETE',
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(undefined, true),
   });
   await parseJsonOrThrow<{ ok: boolean }>(res);
 }
@@ -307,13 +308,12 @@ export async function analyzeUploadedFile(
   form.append('file', file);
   form.append('provider', creds.provider);
   if (creds.perspective) form.append('perspective', creds.perspective);
-  if (creds.apiKey) form.append('apiKey', creds.apiKey);
   if (creds.model) form.append('model', creds.model);
 
   const res = await fetch('/api/analyze/upload', {
     method: 'POST',
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(undefined, true),
     body: form,
   });
   return parseJsonOrThrow<{ analysis: ContractAnalysis; billing: BillingState }>(res);
@@ -326,12 +326,11 @@ export async function analyzeTextOrSample(
   const res = await fetch('/api/analyze/text', {
     method: 'POST',
     credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: buildRequestHeaders({ 'Content-Type': 'application/json' }, true),
     body: JSON.stringify({
       ...payload,
       provider: creds.provider,
       perspective: creds.perspective,
-      apiKey: creds.apiKey,
       model: creds.model,
     }),
   });
@@ -357,7 +356,7 @@ export async function compareVersions(params: {
   const res = await fetch('/api/compare', {
     method: 'POST',
     credentials: 'include',
-    headers: buildAuthHeaders(),
+    headers: buildRequestHeaders(undefined, true),
     body: form,
   });
   const data = await parseJsonOrThrow<{ comparison: VersionComparisonResult }>(res);

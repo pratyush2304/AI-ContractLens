@@ -4,25 +4,37 @@
 
 ## Features
 
-- **User & Admin Authentication**: Sign Up / Sign In with `scrypt` password hashing and HMAC-SHA256 signed sessions (`cl_session` cookie + Bearer token). Includes an **Admin Control Center** for managing user credits/plans and inspecting audit activity.
-- **PDF, DOCX & Text Upload**: Drag-and-drop or browse `.pdf` (via `unpdf`), `.docx` (via `mammoth`), `.txt`, or paste contract text directly. Also includes 3 realistic sample contracts.
-- **Plain-English Clause & Risk Breakdown**: Extracts clauses across Payment Terms, Termination & Renewal, Liability & Indemnification, IP & Ownership, Confidentiality, Non-Compete, Dispute Resolution, and Scope, pairing verbatim quotes with plain-English meanings and suggested negotiation points.
-- **Deadlines & Renewal Tracker**: Detects payment windows, notice cutoffs, term lengths, cure periods, and data-deletion deadlines with `.ics` calendar reminder export.
-- **Contract Version Comparison**: Upload two PDF/DOCX files or paste v1/v2 drafts to inspect line-by-line diffs, clause impact highlights, and risk score delta.
-- **Lawyer Question Generator**: Generates prioritized (`Must Ask`, `Recommended`, `Clarify`) checklists ready to copy or export as Markdown.
-- **Pluggable AI Engine**: Works immediately out of the box using the built-in Clause Risk Engine, with optional **Google Gemini**, **OpenAI**, or **Anthropic** integration via `.env` or the in-app **Engine** settings dialog.
-- **Vercel Ready**: Includes `vercel.json` and `api/index.ts` serverless entrypoint so `/api/*` routes (including PDF & DOCX uploads) deploy cleanly on Vercel.
+- **Hardened User & Admin Authentication**: Sign Up / Sign In restricted to verified `@gmail.com` and `@outlook.com` accounts with `scrypt` (`N=16384, r=8, p=1`), timing-safe HMAC-SHA256 `HttpOnly` cookie sessions (`cl_session`), double-submit CSRF protection (`cl_csrf` / `X-CSRF-Token`), login/signup rate limiting & lockout, and token revocation on logout or password change.
+- **Text PDF, Scanned PDF (OCR), DOCX & Text Upload**: Drag-and-drop or browse `.pdf` (embedded text via `unpdf` + automatic local `tesseract.js` OCR fallback for scanned PDFs), `.docx` (via `mammoth` with ZIP-bomb header checks), `.txt`, or paste contract text directly.
+- **Instant Clause Screener & Review Playbook**: Tailor full reviews by perspective (`Balanced Commercial`, `Freelancer / Consultant`, `Startup / Buyer`, `Agency / Retainer`) or screen single paragraphs at zero credit cost.
+- **Analyze File History & Version Comparison**: Revisit saved past analyses from your account history or compare v1 vs. v2 revisions line-by-line.
+- **Tiered AI Engine Access**:
+  - **Starter Free (`₹0`)**: `Auto (Server default)` open; all other engines visible and locked.
+  - **Pro Credit Pack (`₹2000`, +30 credits)**: Unlocks `Auto`, `Built-in Clause Risk Engine (Local AI)`, and `Google Gemini`.
+  - **Agency Unlimited (`₹5000`, unlimited)**: Unlocks all local and external LLM providers (`OpenAI`, `Anthropic Claude`, `Google Gemini`, `Local AI`).
+- **Vercel Ready**: Includes `vercel.json` (with strict CSP, HSTS, X-Frame-Options, and nosniff security headers) and `api/index.ts`.
 
-## Default Demo & Admin Credentials
+## Production Security Configuration
 
-Configured via `.env` (defaults shown for local/demo use; override `AUTH_SECRET`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD` in Vercel / production):
+Never ship default passwords or fallback signing keys. Set the required environment variables before deploying:
 
-- **Admin Login**: `admin@contractlens.ai` / `Admin@2026`
-- **Demo User Login**: `demo@contractlens.ai` / `Demo@2026`
+1. **`AUTH_SECRET`** *(Required in production)*: At least 32 random bytes (e.g. `openssl rand -hex 32`). The server fails closed at startup if `AUTH_SECRET` is missing, weak, or shorter than 32 characters.
+2. **Admin Account Bootstrapping**: No fixed admin password is ever seeded in production. Set `ADMIN_EMAIL` and a strong `ADMIN_PASSWORD` (10+ characters) via environment variables when initializing an admin user.
+3. **`ALLOWED_ORIGINS`**: Comma-separated list of trusted frontend origins for CORS (e.g. `https://your-app.vercel.app`).
+4. **Stripe Billing**: Set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` (verified on `POST /api/billing/webhook`).
+5. **Serverless Persistence (Vercel / Multi-Instance)**: Local `.data/` JSON snapshots are ephemeral in serverless containers. Set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL` and `KV_REST_API_TOKEN`) for durable serverless persistence across cold starts.
+
+## Privacy & Contract Data Handling
+
+- Uploaded PDF/DOCX binaries are parsed strictly in memory and never written to disk as raw files; contract contents are never written to audit logs.
+- When **Local AI / Auto (without external API keys)** runs, zero contract text leaves your server.
+- When an external AI provider (`Google Gemini`, `OpenAI`, `Anthropic Claude`) is active on upgraded plans, up to `40,000` characters of extracted document text are transmitted over TLS using **server-side API keys only** (user API keys are never collected or stored). Retention is governed by your configured AI provider's API data policy; derived review summaries remain in your account history until you delete or clear them.
 
 ## Getting Started
 
 ```bash
+cp .env.example .env
+# Generate a strong AUTH_SECRET (e.g. openssl rand -hex 32) and set ADMIN_EMAIL / ADMIN_PASSWORD in .env
 npm install
 npm run dev
 ```
@@ -30,16 +42,10 @@ npm run dev
 - Frontend: `http://localhost:5173`
 - Backend API: `http://localhost:3001`
 
-### Deploying to Vercel
-
-1. Push the project (including `vercel.json` and `api/index.ts`) to Vercel.
-2. Set `AUTH_SECRET`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD` in **Project Settings → Environment Variables** (plus optional `STRIPE_SECRET_KEY` and `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`).
-3. Note: Vercel serverless functions enforce a ~4.5 MB request body limit; larger contracts can be compressed or pasted via **Paste contract text instead**.
-
 ## Scripts
 
 - `npm run dev` — Run Express API + Vite dev server concurrently
 - `npm run typecheck` — Type-check frontend and backend
-- `npm test` — Run backend unit and API tests
+- `npm test` — Run backend unit, security, and API tests
 - `npm run build` — Compile backend (`dist-server/`) and frontend (`dist/`)
-- `npm start` — Run production server
+- `npm start` — Run production server (requires `AUTH_SECRET` >= 32 chars)

@@ -40,6 +40,7 @@ import {
 import { AnalysisDashboard } from './components/AnalysisDashboard';
 import { AuthScreen } from './components/AuthScreen';
 import { CheckoutModal } from './components/CheckoutModal';
+import { LegalModal } from './components/LegalModal';
 import { ProviderModal } from './components/ProviderModal';
 import { UploadWorkspace } from './components/UploadWorkspace';
 
@@ -72,7 +73,6 @@ export function App() {
 
   const [credentials, setCredentials] = useState<AnalyzerCredentials>({
     provider: 'auto',
-    apiKey: '',
     model: '',
     perspective: 'general',
   });
@@ -86,6 +86,7 @@ export function App() {
 
   const [providerOpen, setProviderOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [legalOpen, setLegalOpen] = useState(false);
 
   const refreshHistory = async () => {
     const items = await fetchHistory().catch(() => []);
@@ -162,7 +163,7 @@ export function App() {
     setError(null);
     setNotice(null);
     setLastRetryAction(null);
-    setCredentials((prev) => ({ ...prev, provider: 'auto', apiKey: '', model: '' }));
+    setCredentials((prev) => ({ ...prev, provider: 'auto', model: '' }));
     setView('analyze');
   };
 
@@ -476,8 +477,19 @@ export function App() {
 
       <footer className="app-footer">
         <span>ContractLens AI · For freelancers, startups, agencies &amp; small businesses</span>
-        <span>Not a law firm · Confirm material legal decisions with qualified counsel</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
+          <span>Not a law firm · Confirm material legal decisions with qualified counsel</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setLegalOpen(true)}
+          >
+            Privacy &amp; Terms
+          </button>
+        </div>
       </footer>
+
+      <LegalModal open={legalOpen} onClose={() => setLegalOpen(false)} />
 
       <ProviderModal
         open={providerOpen}

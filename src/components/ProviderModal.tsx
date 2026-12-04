@@ -29,7 +29,6 @@ export function ProviderModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const providerSelectId = useId();
   const modelInputId = useId();
-  const keyInputId = useId();
 
   useDialogControl(dialogRef, open);
 
@@ -163,19 +162,9 @@ export function ProviderModal({
                 onChange={(e) => onChange({ ...credentials, model: e.target.value })}
               />
             </div>
-
-            <div className="field-group">
-              <label htmlFor={keyInputId}>Optional Session API Key (kept in memory only)</label>
-              <input
-                id={keyInputId}
-                className="field-input"
-                type="password"
-                autoComplete="off"
-                placeholder="Leave blank to use server .env key or built-in fallback"
-                value={credentials.apiKey ?? ''}
-                onChange={(e) => onChange({ ...credentials, apiKey: e.target.value })}
-              />
-            </div>
+            <p style={{ margin: '0.25rem 0 0', fontSize: '0.78rem', color: 'var(--ink-secondary)' }}>
+              External AI credentials are stored strictly server-side in environment variables and are never sent from the browser.
+            </p>
           </div>
         )}
 

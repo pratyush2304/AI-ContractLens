@@ -5,6 +5,7 @@ import {
   syncUserBillingRecord,
   verifyGenericPayload,
 } from './authStore.js';
+import { loadStoreSnapshot, saveStoreSnapshot } from './persistence.js';
 
 export type PaidPlanId = 'pro-monthly' | 'agency-monthly';
 
@@ -33,8 +34,60 @@ interface OrderPayload {
   exp: number;
 }
 
+interface PersistedBillingData {
+  billingByUser: Record<string, BillingState>;
+  redeemedOrderIds: string[];
+}
+
+const BILLING_FILE = 'contractlens-billing.json';
 const billingByUser = new Map<string, BillingState>();
 const redeemedOrderIds = new Set<string>();
+let initialized = false;
+let disablePersistence = false;
+
+function ensureInitialized(): void {
+  if (initialized) return;
+  initialized = true;
+  if (disablePersistence) return;
+
+  const snapshot = loadStoreSnapshot<PersistedBillingData>(BILLING_FILE);
+  if (snapshot) {
+    if (snapshot.billingByUser && typeof snapshot.billingByUser === 'object') {
+      for (const [email, state] of Object.entries(snapshot.billingByUser)) {
+        if (state && typeof state.creditsRemaining === 'number') {
+          billingByUser.set(email.toLowerCase().trim(), state);
+        }
+      }
+    }
+    if (Array.isArray(snapshot.redeemedOrderIds)) {
+      for (const id of snapshot.redeemedOrderIds) {
+        if (typeof id === 'string') redeemedOrderIds.add(id);
+      }
+    }
+  }
+}
+
+function persistBillingState(): void {
+  if (disablePersistence) return;
+  const obj: Record<string, BillingState> = {};
+  for (const [email, state] of billingByUser.entries()) {
+    obj[email] = state;
+  }
+  saveStoreSnapshot(
+    {
+      billingByUser: obj,
+      redeemedOrderIds: Array.from(redeemedOrderIds).slice(-500),
+    } satisfies PersistedBillingData,
+    BILLING_FILE
+  );
+}
+
+export function resetBillingInitializedForReload(): void {
+  initialized = false;
+  billingByUser.clear();
+  redeemedOrderIds.clear();
+  ensureInitialized();
+}
 
 function defaultBillingForUser(isAdmin = false): BillingState {
   if (isAdmin) {
@@ -54,11 +107,13 @@ function defaultBillingForUser(isAdmin = false): BillingState {
 }
 
 export function getBillingState(userEmail = 'default', isAdmin = false): BillingState {
+  ensureInitialized();
   const key = userEmail.toLowerCase().trim();
   const existing = billingByUser.get(key);
   if (existing) return { ...existing };
   const initial = defaultBillingForUser(isAdmin);
   billingByUser.set(key, initial);
+  persistBillingState();
   return { ...initial };
 }
 
@@ -66,6 +121,7 @@ export function createSandboxCheckoutOrder(
   userEmail: string,
   planId: PaidPlanId
 ): CheckoutInitResponse {
+  ensureInitialized();
   const catalog = PAID_PLAN_CATALOG[planId];
   const orderToken = signGenericPayload({
     orderId: `ord_${crypto.randomBytes(10).toString('hex')}`,
@@ -89,6 +145,7 @@ export function redeemPurchaseForUser(
   planId: PaidPlanId,
   uniqueOrderId: string
 ): BillingState {
+  ensureInitialized();
   if (redeemedOrderIds.has(uniqueOrderId)) {
     throw new Error('This payment order has already been redeemed.');
   }
@@ -115,6 +172,7 @@ export function redeemPurchaseForUser(
 
   billingByUser.set(key, next);
   syncUserBillingRecord(key, next.planId, next.creditsRemaining);
+  persistBillingState();
   return { ...next };
 }
 
@@ -123,6 +181,7 @@ export function completeSandboxOrder(userEmail: string, orderToken: string): {
   planId: PaidPlanId;
   orderId: string;
 } {
+  ensureInitialized();
   const parsed = verifyGenericPayload<OrderPayload>(orderToken);
   if (!parsed || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
     throw new Error('Checkout session expired or invalid. Please start checkout again.');
@@ -138,22 +197,61 @@ export function completeSandboxOrder(userEmail: string, orderToken: string): {
   return { billing, planId: parsed.planId, orderId: parsed.orderId };
 }
 
-export function addDocumentCredits(count = 5, userEmail = 'default'): BillingState {
-  const key = userEmail.toLowerCase().trim();
-  const current = getBillingState(key);
-  const next: BillingState = {
-    ...current,
-    creditsRemaining: current.creditsRemaining + count,
-  };
-  billingByUser.set(key, next);
-  syncUserBillingRecord(key, next.planId, next.creditsRemaining);
-  return { ...next };
+/**
+ * Verifies Stripe webhook HMAC-SHA256 `Stripe-Signature` header (`t=...,v1=...`)
+ * with 5-minute replay tolerance and timing-safe comparison.
+ */
+export function verifyStripeWebhookSignature(
+  rawBody: Buffer,
+  signatureHeader: string,
+  webhookSecret: string
+): boolean {
+  if (!signatureHeader || !webhookSecret) return false;
+  const parts = signatureHeader.split(',').map((s) => s.trim());
+  let timestamp = '';
+  const signatures: string[] = [];
+
+  for (const part of parts) {
+    const [k, v] = part.split('=');
+    if (k === 't' && v) timestamp = v;
+    if (k === 'v1' && v) signatures.push(v);
+  }
+
+  const tsNum = Number(timestamp);
+  if (!timestamp || !Number.isFinite(tsNum) || signatures.length === 0) {
+    return false;
+  }
+
+  const ageSeconds = Math.abs(Math.floor(Date.now() / 1000) - tsNum);
+  if (ageSeconds > 300) {
+    return false;
+  }
+
+  const signedPayload = `${timestamp}.${rawBody.toString('utf8')}`;
+  const expectedSig = crypto
+    .createHmac('sha256', webhookSecret)
+    .update(signedPayload, 'utf8')
+    .digest('hex');
+
+  const expectedBuf = Buffer.from(expectedSig, 'hex');
+  return signatures.some((sig) => {
+    try {
+      const actualBuf = Buffer.from(sig, 'hex');
+      return (
+        actualBuf.length === expectedBuf.length &&
+        crypto.timingSafeEqual(actualBuf, expectedBuf)
+      );
+    } catch {
+      return false;
+    }
+  });
 }
 
 export function setExactBillingForUser(
   userEmail: string,
   updates: { creditsRemaining?: number; planId?: BillingPlanId }
 ): BillingState {
+  ensureInitialized();
   const key = userEmail.toLowerCase().trim();
   const current = getBillingState(key);
   const next: BillingState = {
@@ -165,28 +263,19 @@ export function setExactBillingForUser(
         : current.creditsRemaining,
   };
   billingByUser.set(key, next);
+  persistBillingState();
   return { ...next };
 }
 
-export function hasAnalysisCredit(
+/**
+ * Atomically checks and reserves 1 credit synchronously BEFORE file parsing or AI execution
+ * so parallel concurrent uploads cannot double-spend the last remaining credit.
+ */
+export function reserveAnalysisCredit(
   userEmail = 'default',
   isAdmin = false
-): { allowed: boolean; billing: BillingState } {
-  const key = userEmail.toLowerCase().trim();
-  const current = getBillingState(key, isAdmin);
-  if (current.planId === 'agency-monthly' || isAdmin) {
-    return { allowed: true, billing: { ...current } };
-  }
-  return {
-    allowed: current.creditsRemaining > 0,
-    billing: { ...current },
-  };
-}
-
-export function consumeAnalysisCredit(
-  userEmail = 'default',
-  isAdmin = false
-): { allowed: boolean; billing: BillingState } {
+): { allowed: boolean; billing: BillingState; reservedCredit: boolean } {
+  ensureInitialized();
   const key = userEmail.toLowerCase().trim();
   const current = getBillingState(key, isAdmin);
 
@@ -196,11 +285,12 @@ export function consumeAnalysisCredit(
       documentsAnalyzedThisMonth: current.documentsAnalyzedThisMonth + 1,
     };
     billingByUser.set(key, next);
-    return { allowed: true, billing: { ...next } };
+    persistBillingState();
+    return { allowed: true, billing: { ...next }, reservedCredit: false };
   }
 
   if (current.creditsRemaining <= 0) {
-    return { allowed: false, billing: { ...current } };
+    return { allowed: false, billing: { ...current }, reservedCredit: false };
   }
 
   const next: BillingState = {
@@ -210,10 +300,36 @@ export function consumeAnalysisCredit(
   };
   billingByUser.set(key, next);
   syncUserBillingRecord(key, next.planId, next.creditsRemaining);
-  return { allowed: true, billing: { ...next } };
+  persistBillingState();
+  return { allowed: true, billing: { ...next }, reservedCredit: true };
+}
+
+export function refundReservedAnalysisCredit(
+  userEmail = 'default',
+  isAdmin = false
+): BillingState {
+  ensureInitialized();
+  const key = userEmail.toLowerCase().trim();
+  const current = getBillingState(key, isAdmin);
+
+  if (current.planId === 'agency-monthly' || isAdmin) {
+    return { ...current };
+  }
+
+  const next: BillingState = {
+    ...current,
+    creditsRemaining: current.creditsRemaining + 1,
+    documentsAnalyzedThisMonth: Math.max(0, current.documentsAnalyzedThisMonth - 1),
+  };
+  billingByUser.set(key, next);
+  syncUserBillingRecord(key, next.planId, next.creditsRemaining);
+  persistBillingState();
+  return { ...next };
 }
 
 export function resetBillingForTests(): void {
+  disablePersistence = true;
+  initialized = false;
   billingByUser.clear();
   redeemedOrderIds.clear();
 }

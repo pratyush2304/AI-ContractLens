@@ -1,7 +1,6 @@
 import mammoth from 'mammoth';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { createWorker } from 'tesseract.js';
 import { extractImages, extractText, getDocumentProxy } from 'unpdf';
 import type { ExtractionMethod } from '../../../shared/types.js';
@@ -21,78 +20,6 @@ const MAX_DOCX_ENTRIES = 500;
 const MAX_DOCX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB zip-bomb guard
 const PARSE_TIMEOUT_MS = 12_000;
 const OCR_TIMEOUT_MS = 35_000;
-
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function makePngChunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, 'ascii');
-  const crcInput = Buffer.concat([typeBuf, data]);
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(crcInput), 0);
-  return Buffer.concat([len, typeBuf, data, crcBuf]);
-}
-
-/**
- * Converts raw PDF image pixel arrays (1, 3, or 4 channels) into an in-memory PNG
- * buffer using Node built-in zlib so Tesseract OCR can read scanned PDF pages
- * without native canvas binaries.
- */
-function encodeRawImageToPngBuffer(
-  data: Uint8ClampedArray,
-  width: number,
-  height: number,
-  channels: 1 | 3 | 4
-): Buffer {
-  const colorType = channels === 1 ? 0 : channels === 3 ? 2 : 6;
-  const rowBytes = width * channels;
-  const rawScanlines = Buffer.alloc(height * (1 + rowBytes));
-
-  for (let y = 0; y < height; y += 1) {
-    const dstOffset = y * (1 + rowBytes);
-    rawScanlines[dstOffset] = 0; // Filter type 0 (None)
-    const srcStart = y * rowBytes;
-    const srcEnd = srcStart + rowBytes;
-    rawScanlines.set(data.subarray(srcStart, srcEnd), dstOffset + 1);
-  }
-
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = colorType;
-  ihdr[10] = 0; // compression
-  ihdr[11] = 0; // filter
-  ihdr[12] = 0; // interlace
-
-  const compressed = zlib.deflateSync(rawScanlines);
-
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    makePngChunk('IHDR', ihdr),
-    makePngChunk('IDAT', compressed),
-    makePngChunk('IEND', Buffer.alloc(0)),
-  ]);
-}
 
 function resolveLocalTesseractLangPath(): string | undefined {
   try {
@@ -118,14 +45,10 @@ async function runOcrOnScannedPdf(
   const chunks: string[] = [];
   try {
     for (let pageNum = 1; pageNum <= pagesToScan; pageNum += 1) {
-      const images = await extractImages(pdf, pageNum);
+      const images = await extractImages(pdf, pageNum, { format: 'png' });
       for (const img of images) {
-        if (!img.data || img.width < 40 || img.height < 16) continue;
-        const expectedLen = img.width * img.height * img.channels;
-        if (img.data.length < expectedLen) continue;
-
-        const pngBuf = encodeRawImageToPngBuffer(img.data, img.width, img.height, img.channels);
-        const recognized = await worker.recognize(pngBuf);
+        if (!img.data || img.data.length === 0 || img.width < 40 || img.height < 16) continue;
+        const recognized = await worker.recognize(Buffer.from(img.data));
         const pageText = recognized?.data?.text?.trim();
         if (pageText) {
           chunks.push(pageText);
@@ -300,7 +223,6 @@ export async function parseUploadedContract(
     if (normalizeContractText(rawText).length >= 40) {
       extractionMethod = 'pdf-text';
     } else {
-      // Scanned or image-only PDF: fall back automatically to local OCR extraction
       const ocrText = await withTimeout(
         runOcrOnScannedPdf(pdf),
         OCR_TIMEOUT_MS,
@@ -358,6 +280,8 @@ export async function parseUploadedContract(
 
 export function normalizeContractText(input: string): string {
   return input
+    // Strip ASCII control characters (except \n/\r/\t) & Unicode bidi spoofing overrides
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069\u200B-\u200F\uFEFF]/g, '')
     .replace(/\r\n/g, '\n')
     .replace(/\u00a0/g, ' ')
     .replace(/[ \t]{2,}/g, ' ')
