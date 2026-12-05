@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit && tsc -p server/tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
     "@tesseract.js-data/eng": "^1.0.0",
     "cors": "^2.8.5",
     "diff": "^9.0.0",

@@ -21,6 +21,7 @@ import {
   changeUserPassword,
   clearSessionCookie,
   ensureCsrfCookie,
+  extractToken,
   getAdminMetrics,
   getAllUsersForAdmin,
   recordAudit,
@@ -42,6 +43,7 @@ import {
   refundReservedAnalysisCredit,
   reserveAnalysisCredit,
   setExactBillingForUser,
+  verifySandboxOrderToken,
   verifyStripeWebhookSignature,
   type PaidPlanId,
 } from './services/billingStore.js';
@@ -57,6 +59,25 @@ import {
 import { analyzeContract, getProviderStatus } from './services/llmAnalyzer.js';
 import { hydrateRemoteStore, isDurablePersistenceConfigured } from './services/persistence.js';
 import { createIpRateLimitMiddleware } from './services/rateLimiter.js';
+import {
+  sbAuthenticateUser,
+  sbChangePassword,
+  sbClearUserHistory,
+  sbDeleteUserHistoryItem,
+  sbGetAdminOverview,
+  sbGetBillingState,
+  sbGetUserHistoryItem,
+  sbListUserHistory,
+  sbLogoutToken,
+  sbRecordAudit,
+  sbRedeemPurchaseForUser,
+  sbRefundAnalysisCredit,
+  sbRegisterUser,
+  sbReserveAnalysisCredit,
+  sbSaveAnalysisToHistory,
+  sbUpdateUserCreditsByAdmin,
+} from './services/supabaseBackend.js';
+import { isSupabaseConfigured } from './services/supabaseClient.js';
 import { compareContractVersions } from './services/versionComparer.js';
 
 const upload = multer({
@@ -119,6 +140,7 @@ function getOriginBase(req: Request): string {
 }
 
 async function runDeduplicatedAnalysis(params: {
+  userId: string;
   userEmail: string;
   isAdmin: boolean;
   text: string;
@@ -130,6 +152,7 @@ async function runDeduplicatedAnalysis(params: {
   model?: string;
   wasTruncated?: boolean;
 }) {
+  const useSupabase = isSupabaseConfigured();
   const dedupKey = buildDedupKey(
     params.userEmail,
     params.provider || 'auto',
@@ -141,7 +164,9 @@ async function runDeduplicatedAnalysis(params: {
   const cached = analysisCache.get(dedupKey);
   if (cached && cached.expiresAt > Date.now()) {
     // Refund the pre-reserved credit since this duplicate cached hit is served free
-    const billing = refundReservedAnalysisCredit(params.userEmail, params.isAdmin);
+    const billing = useSupabase
+      ? await sbRefundAnalysisCredit(params.userId, params.isAdmin)
+      : refundReservedAnalysisCredit(params.userEmail, params.isAdmin);
     return {
       analysis: { ...cached.analysis, deduplicated: true },
       billing,
@@ -173,6 +198,14 @@ async function runDeduplicatedAnalysis(params: {
         if (oldestKey) analysisCache.delete(oldestKey);
       }
       analysisCache.set(dedupKey, { analysis, expiresAt: Date.now() + CACHE_TTL_MS });
+      if (useSupabase) {
+        await sbSaveAnalysisToHistory(params.userId, params.userEmail, analysis);
+        return {
+          analysis,
+          billing: await sbGetBillingState(params.userId),
+          wasCached: false,
+        };
+      }
       saveAnalysisToHistory(params.userEmail, analysis);
       return {
         analysis,
@@ -181,7 +214,9 @@ async function runDeduplicatedAnalysis(params: {
       };
     }
 
-    const billing = refundReservedAnalysisCredit(params.userEmail, params.isAdmin);
+    const billing = useSupabase
+      ? await sbRefundAnalysisCredit(params.userId, params.isAdmin)
+      : refundReservedAnalysisCredit(params.userEmail, params.isAdmin);
     return {
       analysis: { ...analysis, deduplicated: true },
       billing,
@@ -199,7 +234,7 @@ export function resetAnalysisCacheForTests(): void {
   inFlightAnalyses.clear();
 }
 
-function buildAllowedOrigins(): Set<string> {
+export function buildAllowedOrigins(): Set<string> {
   const set = new Set<string>();
   const envList = (process.env.ALLOWED_ORIGINS || '')
     .split(',')
@@ -208,8 +243,15 @@ function buildAllowedOrigins(): Set<string> {
   for (const origin of envList) {
     set.add(origin);
   }
-  if (process.env.VERCEL_URL) {
-    set.add(`https://${process.env.VERCEL_URL.trim()}`);
+  for (const vercelHost of [
+    process.env.VERCEL_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+    process.env.VERCEL_BRANCH_URL,
+  ]) {
+    const cleaned = vercelHost?.trim();
+    if (cleaned) {
+      set.add(cleaned.startsWith('http') ? cleaned : `https://${cleaned}`);
+    }
   }
   if (process.env.NODE_ENV !== 'production') {
     set.add('http://localhost:5173');
@@ -264,9 +306,12 @@ export function createApp() {
     })
   );
 
-  // Lazy one-time serverless KV hydration if UPSTASH_REDIS_REST_URL / KV_REST_API_URL is configured
+  // Lazy one-time serverless KV hydration if UPSTASH_REDIS_REST_URL / KV_REST_API_URL is configured (skipped when using Supabase Postgres)
   let hydrationPromise: Promise<void> | null = null;
   app.use((_req: Request, _res: Response, next: NextFunction) => {
+    if (isSupabaseConfigured()) {
+      return next();
+    }
     if (!hydrationPromise) {
       hydrationPromise = hydrateRemoteStore([
         'contractlens-store.json',
@@ -281,7 +326,7 @@ export function createApp() {
   app.post(
     '/api/billing/webhook',
     express.raw({ type: 'application/json', limit: '512kb' }),
-    (req: Request, res: Response) => {
+    async (req: Request, res: Response) => {
       try {
         const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim() || '';
         if (!webhookSecret) {
@@ -316,13 +361,23 @@ export function createApp() {
             (metaPlan === 'pro-monthly' || metaPlan === 'agency-monthly')
           ) {
             try {
-              redeemPurchaseForUser(userEmail, metaPlan, `stripe_${session.id}`);
-              recordAudit({
-                userEmail,
-                userRole: 'user',
-                action: 'PURCHASE_PLAN',
-                detail: `Confirmed ${PAID_PLAN_CATALOG[metaPlan].name} via Stripe webhook`,
-              });
+              if (isSupabaseConfigured()) {
+                await sbRedeemPurchaseForUser(userEmail, metaPlan, `stripe_${session.id}`);
+                await sbRecordAudit({
+                  userEmail,
+                  userRole: 'user',
+                  action: 'PURCHASE_PLAN',
+                  detail: `Confirmed ${PAID_PLAN_CATALOG[metaPlan].name} via Stripe webhook`,
+                });
+              } else {
+                redeemPurchaseForUser(userEmail, metaPlan, `stripe_${session.id}`);
+                recordAudit({
+                  userEmail,
+                  userRole: 'user',
+                  action: 'PURCHASE_PLAN',
+                  detail: `Confirmed ${PAID_PLAN_CATALOG[metaPlan].name} via Stripe webhook`,
+                });
+              }
             } catch {
               // Ignore idempotent duplicate webhook deliveries gracefully
             }
@@ -370,10 +425,12 @@ export function createApp() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const useSupabase = isSupabaseConfigured();
     res.json({
       ok: true,
       service: 'contractlens-ai',
-      durablePersistence: isDurablePersistenceConfigured(),
+      durablePersistence: useSupabase || isDurablePersistenceConfigured(),
+      backend: useSupabase ? 'supabase' : 'local',
       timestamp: new Date().toISOString(),
     });
   });
@@ -383,6 +440,7 @@ export function createApp() {
   app.get('/api/auth/providers', (_req: Request, res: Response) => {
     res.json({
       stripeEnabled: Boolean(process.env.STRIPE_SECRET_KEY?.trim()),
+      supabaseEnabled: isSupabaseConfigured(),
     });
   });
 
@@ -391,13 +449,22 @@ export function createApp() {
     res.json({ user: req.user ?? null });
   });
 
-  app.post('/api/auth/register', registerRateLimit, (req: Request, res: Response) => {
+  app.post('/api/auth/register', registerRateLimit, async (req: Request, res: Response) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
         name?: unknown;
         email?: unknown;
         password?: unknown;
       };
+      if (isSupabaseConfigured()) {
+        const { user, token, billing } = await sbRegisterUser(
+          body.name ?? '',
+          body.email ?? '',
+          body.password ?? ''
+        );
+        setSessionCookie(res, req, token);
+        return res.status(201).json({ user, token, billing });
+      }
       const { user, token } = registerNewUser(body.name ?? '', body.email ?? '', body.password ?? '');
       setSessionCookie(res, req, token);
       const billing = getBillingState(user.email, user.role === 'admin');
@@ -408,12 +475,20 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/login', loginRateLimit, (req: Request, res: Response) => {
+  app.post('/api/auth/login', loginRateLimit, async (req: Request, res: Response) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
         email?: unknown;
         password?: unknown;
       };
+      if (isSupabaseConfigured()) {
+        const { user, token, billing } = await sbAuthenticateUser(
+          body.email ?? '',
+          body.password ?? ''
+        );
+        setSessionCookie(res, req, token);
+        return res.json({ user, token, billing });
+      }
       const { user, token } = authenticateUser(body.email ?? '', body.password ?? '');
       setSessionCookie(res, req, token);
       const billing = getBillingState(user.email, user.role === 'admin');
@@ -429,12 +504,23 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { currentPassword, newPassword } = req.body as {
         currentPassword?: string;
         newPassword?: string;
       };
+      if (isSupabaseConfigured()) {
+        await sbChangePassword(
+          req.user!.id,
+          req.user!.email,
+          currentPassword ?? '',
+          newPassword ?? '',
+          req.rawAuthToken
+        );
+        clearSessionCookie(res);
+        return res.json({ ok: true, reauthRequired: true });
+      }
       changeUserPassword(
         req.user!.email,
         currentPassword ?? '',
@@ -449,35 +535,50 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/logout', (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/auth/logout', async (req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      await sbLogoutToken(extractToken(req));
+      clearSessionCookie(res);
+      return res.json({ ok: true });
+    }
     revokeRequestSession(req, res);
-    res.json({ ok: true });
+    return res.json({ ok: true });
   });
 
   // --- Admin Endpoints ---
 
-  app.get('/api/admin/overview', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
-    const metrics = getAdminMetrics();
-    const providerStatus = getProviderStatus();
-    const users = getAllUsersForAdmin().map((u) => {
-      const b = getBillingState(u.email, u.role === 'admin');
-      return { ...u, planId: b.planId, creditsRemaining: b.creditsRemaining };
-    });
+  app.get('/api/admin/overview', requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const providerStatus = getProviderStatus();
+      if (isSupabaseConfigured()) {
+        const overview = await sbGetAdminOverview(providerStatus.activeDefault);
+        return res.json(overview);
+      }
 
-    res.json({
-      stats: {
-        totalUsers: metrics.totalUsers,
-        adminUsers: metrics.adminUsers,
-        totalAnalyses: metrics.totalAnalyses,
-        highRiskCount: metrics.highRiskCount,
-        providerDefault: providerStatus.activeDefault,
-      },
-      users,
-      recentActivity: metrics.recentActivity,
-    });
+      const metrics = getAdminMetrics();
+      const users = getAllUsersForAdmin().map((u) => {
+        const b = getBillingState(u.email, u.role === 'admin');
+        return { ...u, planId: b.planId, creditsRemaining: b.creditsRemaining };
+      });
+
+      return res.json({
+        stats: {
+          totalUsers: metrics.totalUsers,
+          adminUsers: metrics.adminUsers,
+          totalAnalyses: metrics.totalAnalyses,
+          highRiskCount: metrics.highRiskCount,
+          providerDefault: providerStatus.activeDefault,
+        },
+        users,
+        recentActivity: metrics.recentActivity,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to load admin overview.';
+      return res.status(500).json({ error: message });
+    }
   });
 
-  app.post('/api/admin/users/credits', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/admin/users/credits', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { userId, creditsRemaining, planId } = req.body as {
         userId?: string;
@@ -486,6 +587,16 @@ export function createApp() {
       };
       if (!userId) {
         return res.status(400).json({ error: 'userId is required.' });
+      }
+      if (isSupabaseConfigured()) {
+        const updated = await sbUpdateUserCreditsByAdmin(userId, { creditsRemaining, planId });
+        await sbRecordAudit({
+          userEmail: req.user!.email,
+          userRole: req.user!.role,
+          action: 'ADMIN_CREDIT_UPDATE',
+          detail: `Updated ${updated.email} (${updated.planId}, ${updated.creditsRemaining} credits)`,
+        });
+        return res.json({ user: updated });
       }
       const updated = updateUserCreditsByAdmin(userId, { creditsRemaining, planId });
       setExactBillingForUser(updated.email, { creditsRemaining, planId });
@@ -514,8 +625,16 @@ export function createApp() {
 
   // --- Billing & Purchase Checkout (Paid Credit Tiers) ---
 
-  app.get('/api/billing', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    res.json(getBillingState(req.user!.email, req.user!.role === 'admin'));
+  app.get('/api/billing', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (isSupabaseConfigured()) {
+        return res.json(await sbGetBillingState(req.user!.id));
+      }
+      return res.json(getBillingState(req.user!.email, req.user!.role === 'admin'));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to load billing status.';
+      return res.status(500).json({ error: message });
+    }
   });
 
   app.post(
@@ -633,6 +752,21 @@ export function createApp() {
               .json({ error: 'Payment session belongs to a different account.' });
           }
 
+          if (isSupabaseConfigured()) {
+            const billing = await sbRedeemPurchaseForUser(
+              req.user!.email,
+              metaPlan,
+              `stripe_${session.id}`
+            );
+            await sbRecordAudit({
+              userEmail: req.user!.email,
+              userRole: req.user!.role,
+              action: 'PURCHASE_PLAN',
+              detail: `Purchased ${PAID_PLAN_CATALOG[metaPlan].name} via Stripe`,
+            });
+            return res.json({ billing, planId: metaPlan });
+          }
+
           const billing = redeemPurchaseForUser(req.user!.email, metaPlan, `stripe_${session.id}`);
           recordAudit({
             userEmail: req.user!.email,
@@ -645,6 +779,22 @@ export function createApp() {
 
         if (!orderToken) {
           return res.status(400).json({ error: 'Missing orderToken or stripeSessionId.' });
+        }
+
+        if (isSupabaseConfigured()) {
+          const verified = verifySandboxOrderToken(req.user!.email, orderToken);
+          const billing = await sbRedeemPurchaseForUser(
+            req.user!.email,
+            verified.planId,
+            verified.orderId
+          );
+          await sbRecordAudit({
+            userEmail: req.user!.email,
+            userRole: req.user!.role,
+            action: 'PURCHASE_PLAN',
+            detail: `Purchased ${PAID_PLAN_CATALOG[verified.planId].name} (card •••• ${cardLast4 || '4242'})`,
+          });
+          return res.json({ billing, planId: verified.planId });
         }
 
         const result = completeSandboxOrder(req.user!.email, orderToken);
@@ -664,36 +814,52 @@ export function createApp() {
 
   // --- Analysis File History Endpoints ---
 
-  app.get('/api/history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    res.json({ history: listUserHistory(req.user!.email) });
+  app.get('/api/history', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (isSupabaseConfigured()) {
+        return res.json({ history: await sbListUserHistory(req.user!.id) });
+      }
+      return res.json({ history: listUserHistory(req.user!.email) });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to load analysis history.';
+      return res.status(500).json({ error: message });
+    }
   });
 
-  app.get('/api/history/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/history/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = String(req.params.id || '').trim();
     if (!id) {
       return res.status(400).json({ error: 'History item id is required.' });
     }
-    const item = getUserHistoryItem(req.user!.email, id);
+    const item = isSupabaseConfigured()
+      ? await sbGetUserHistoryItem(req.user!.id, id)
+      : getUserHistoryItem(req.user!.email, id);
     if (!item) {
       return res.status(404).json({ error: 'History record not found.' });
     }
     return res.json({ item });
   });
 
-  app.delete('/api/history/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/history/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = String(req.params.id || '').trim();
     if (!id) {
       return res.status(400).json({ error: 'History item id is required.' });
     }
-    const removed = deleteUserHistoryItem(req.user!.email, id);
+    const removed = isSupabaseConfigured()
+      ? await sbDeleteUserHistoryItem(req.user!.id, id)
+      : deleteUserHistoryItem(req.user!.email, id);
     if (!removed) {
       return res.status(404).json({ error: 'History record not found.' });
     }
     return res.json({ ok: true });
   });
 
-  app.delete('/api/history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    clearUserHistory(req.user!.email);
+  app.delete('/api/history', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      await sbClearUserHistory(req.user!.id);
+    } else {
+      clearUserHistory(req.user!.email);
+    }
     res.json({ ok: true });
   });
 
@@ -753,7 +919,10 @@ export function createApp() {
             .json({ error: 'No contract file provided. Upload a PDF (text or scanned), DOCX, or TXT file.' });
         }
 
-        const currentBilling = getBillingState(req.user!.email, isAdmin);
+        const useSupabase = isSupabaseConfigured();
+        const currentBilling = useSupabase
+          ? await sbGetBillingState(req.user!.id)
+          : getBillingState(req.user!.email, isAdmin);
         const requestedProvider = normalizeRequestedProvider(req.body?.provider);
         const providerPolicy = isProviderAllowedForPlan(
           requestedProvider,
@@ -764,7 +933,9 @@ export function createApp() {
           return res.status(403).json({ error: providerPolicy.reason });
         }
 
-        const creditReservation = reserveAnalysisCredit(req.user!.email, isAdmin);
+        const creditReservation = useSupabase
+          ? await sbReserveAnalysisCredit(req.user!.id, isAdmin)
+          : reserveAnalysisCredit(req.user!.email, isAdmin);
         if (!creditReservation.allowed) {
           return res.status(402).json({
             error:
@@ -785,6 +956,7 @@ export function createApp() {
           typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
 
         const { analysis, billing, wasCached } = await runDeduplicatedAnalysis({
+          userId: req.user!.id,
           userEmail: req.user!.email,
           isAdmin,
           text: parsed.text,
@@ -799,22 +971,28 @@ export function createApp() {
         reserved = false;
 
         if (!wasCached) {
-          recordAudit(
-            {
-              userEmail: req.user!.email,
-              userRole: req.user!.role,
-              action: 'ANALYZE_UPLOAD',
-              detail: `Analyzed ${parsed.extractionMethod === 'pdf-ocr' ? 'Scanned PDF (OCR)' : parsed.fileType.toUpperCase()} document (${analysis.wordCount} words)`,
-              riskLevel: analysis.overallRiskLevel,
-            },
-            true
-          );
+          const auditEntry = {
+            userEmail: req.user!.email,
+            userRole: req.user!.role,
+            action: 'ANALYZE_UPLOAD' as const,
+            detail: `Analyzed ${parsed.extractionMethod === 'pdf-ocr' ? 'Scanned PDF (OCR)' : parsed.fileType.toUpperCase()} document (${analysis.wordCount} words)`,
+            riskLevel: analysis.overallRiskLevel,
+          };
+          if (useSupabase) {
+            await sbRecordAudit(auditEntry);
+          } else {
+            recordAudit(auditEntry, true);
+          }
         }
 
         return res.json({ analysis, billing });
       } catch (error) {
         if (reserved) {
-          refundReservedAnalysisCredit(req.user!.email, isAdmin);
+          if (isSupabaseConfigured()) {
+            await sbRefundAnalysisCredit(req.user!.id, isAdmin).catch(() => undefined);
+          } else {
+            refundReservedAnalysisCredit(req.user!.email, isAdmin);
+          }
         }
         const message =
           error instanceof Error ? error.message : 'Failed to analyze uploaded contract.';
@@ -859,7 +1037,10 @@ export function createApp() {
           .json({ error: 'Please provide at least 40 characters of contract text.' });
       }
 
-      const currentBilling = getBillingState(req.user!.email, isAdmin);
+      const useSupabase = isSupabaseConfigured();
+      const currentBilling = useSupabase
+        ? await sbGetBillingState(req.user!.id)
+        : getBillingState(req.user!.email, isAdmin);
       const requestedProvider = normalizeRequestedProvider(provider);
       const providerPolicy = isProviderAllowedForPlan(
         requestedProvider,
@@ -870,7 +1051,9 @@ export function createApp() {
         return res.status(403).json({ error: providerPolicy.reason });
       }
 
-      const creditReservation = reserveAnalysisCredit(req.user!.email, isAdmin);
+      const creditReservation = useSupabase
+        ? await sbReserveAnalysisCredit(req.user!.id, isAdmin)
+        : reserveAnalysisCredit(req.user!.email, isAdmin);
       if (!creditReservation.allowed) {
         return res.status(402).json({
           error:
@@ -885,6 +1068,7 @@ export function createApp() {
       const boundedText = normalized.slice(0, 120_000);
 
       const { analysis, billing, wasCached } = await runDeduplicatedAnalysis({
+        userId: req.user!.id,
         userEmail: req.user!.email,
         isAdmin,
         text: boundedText,
@@ -899,22 +1083,28 @@ export function createApp() {
       reserved = false;
 
       if (!wasCached) {
-        recordAudit(
-          {
-            userEmail: req.user!.email,
-            userRole: req.user!.role,
-            action: 'ANALYZE_TEXT',
-            detail: `Analyzed ${fileType === 'sample' ? targetName : 'pasted contract'} (${analysis.wordCount} words)`,
-            riskLevel: analysis.overallRiskLevel,
-          },
-          true
-        );
+        const auditEntry = {
+          userEmail: req.user!.email,
+          userRole: req.user!.role,
+          action: 'ANALYZE_TEXT' as const,
+          detail: `Analyzed ${fileType === 'sample' ? targetName : 'pasted contract'} (${analysis.wordCount} words)`,
+          riskLevel: analysis.overallRiskLevel,
+        };
+        if (useSupabase) {
+          await sbRecordAudit(auditEntry);
+        } else {
+          recordAudit(auditEntry, true);
+        }
       }
 
       return res.json({ analysis, billing });
     } catch (error) {
       if (reserved) {
-        refundReservedAnalysisCredit(req.user!.email, isAdmin);
+        if (isSupabaseConfigured()) {
+          await sbRefundAnalysisCredit(req.user!.id, isAdmin).catch(() => undefined);
+        } else {
+          refundReservedAnalysisCredit(req.user!.email, isAdmin);
+        }
       }
       const message = error instanceof Error ? error.message : 'Failed to analyze contract text.';
       return res.status(400).json({ error: message });
@@ -972,12 +1162,17 @@ export function createApp() {
         }
 
         const comparison = compareContractVersions(v1Text, v2Text, v1Name, v2Name);
-        recordAudit({
+        const compareAudit = {
           userEmail: req.user!.email,
           userRole: req.user!.role,
-          action: 'COMPARE_VERSIONS',
+          action: 'COMPARE_VERSIONS' as const,
           detail: `Compared two versions (risk delta ${comparison.riskDelta})`,
-        });
+        };
+        if (isSupabaseConfigured()) {
+          await sbRecordAudit(compareAudit);
+        } else {
+          recordAudit(compareAudit);
+        }
         return res.json({ comparison });
       } catch (error) {
         const message =

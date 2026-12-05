@@ -176,12 +176,10 @@ export function redeemPurchaseForUser(
   return { ...next };
 }
 
-export function completeSandboxOrder(userEmail: string, orderToken: string): {
-  billing: BillingState;
-  planId: PaidPlanId;
-  orderId: string;
-} {
-  ensureInitialized();
+export function verifySandboxOrderToken(
+  userEmail: string,
+  orderToken: string
+): { planId: PaidPlanId; orderId: string } {
   const parsed = verifyGenericPayload<OrderPayload>(orderToken);
   if (!parsed || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
     throw new Error('Checkout session expired or invalid. Please start checkout again.');
@@ -192,9 +190,18 @@ export function completeSandboxOrder(userEmail: string, orderToken: string): {
   if (!(parsed.planId in PAID_PLAN_CATALOG)) {
     throw new Error('Unsupported plan selected.');
   }
+  return { planId: parsed.planId, orderId: parsed.orderId };
+}
 
-  const billing = redeemPurchaseForUser(userEmail, parsed.planId, parsed.orderId);
-  return { billing, planId: parsed.planId, orderId: parsed.orderId };
+export function completeSandboxOrder(userEmail: string, orderToken: string): {
+  billing: BillingState;
+  planId: PaidPlanId;
+  orderId: string;
+} {
+  ensureInitialized();
+  const { planId, orderId } = verifySandboxOrderToken(userEmail, orderToken);
+  const billing = redeemPurchaseForUser(userEmail, planId, orderId);
+  return { billing, planId, orderId };
 }
 
 /**

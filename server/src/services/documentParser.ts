@@ -1,7 +1,6 @@
 import mammoth from 'mammoth';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { createWorker } from 'tesseract.js';
 import { extractImages, extractText, getDocumentProxy } from 'unpdf';
 import type { ExtractionMethod } from '../../../shared/types.js';
 
@@ -34,6 +33,7 @@ function resolveLocalTesseractLangPath(): string | undefined {
 async function runOcrOnScannedPdf(
   pdf: Awaited<ReturnType<typeof getDocumentProxy>>
 ): Promise<string> {
+  const { createWorker } = await import('tesseract.js');
   const pagesToScan = Math.min(pdf.numPages, MAX_OCR_PAGES);
   const langPath = resolveLocalTesseractLangPath();
   const worker = await createWorker('eng', 1, {

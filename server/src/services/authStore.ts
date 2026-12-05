@@ -7,6 +7,8 @@ import {
 } from '../../../shared/authValidation.js';
 import type { AuditLogEntry, AuthUser, BillingPlanId, UserRole } from '../../../shared/types.js';
 import { loadStoreSnapshot, saveStoreSnapshot } from './persistence.js';
+import { sbGetUserFromToken } from './supabaseBackend.js';
+import { isSupabaseConfigured } from './supabaseClient.js';
 
 interface StoredUser {
   id: string;
@@ -41,6 +43,7 @@ interface PersistedAuthData {
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
   authTokenPayload?: TokenPayload;
+  rawAuthToken?: string;
 }
 
 const COOKIE_NAME = 'cl_session';
@@ -61,6 +64,7 @@ let ephemeralDevSecret: string | null = null;
 
 export function assertProductionSecurityConfig(): void {
   if (process.env.NODE_ENV !== 'production') return;
+  if (isSupabaseConfigured()) return;
   const secret = process.env.AUTH_SECRET?.trim() || '';
   if (!secret || secret.length < 32 || WEAK_SECRET_VALUES.has(secret.toLowerCase())) {
     throw new Error(
@@ -71,6 +75,20 @@ export function assertProductionSecurityConfig(): void {
 
 function getAuthSecret(): string {
   const configured = process.env.AUTH_SECRET?.trim() || '';
+  if (configured.length >= 32 && !WEAK_SECRET_VALUES.has(configured.toLowerCase())) {
+    return configured;
+  }
+  if (isSupabaseConfigured()) {
+    const sbSecret = (
+      process.env.SUPABASE_SECRET_KEY ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      ''
+    ).trim();
+    return crypto
+      .createHmac('sha256', 'contractlens-order-signing-v1')
+      .update(sbSecret)
+      .digest('hex');
+  }
   if (process.env.NODE_ENV === 'production') {
     assertProductionSecurityConfig();
     return configured;
@@ -623,7 +641,7 @@ export function verifyCsrfProtection(
   };
 }
 
-function extractToken(req: Request): string | null {
+export function extractToken(req: Request): string | null {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     return authHeader.slice(7).trim();
@@ -631,54 +649,73 @@ function extractToken(req: Request): string | null {
   return getCookieValue(req, COOKIE_NAME);
 }
 
-export function attachUser(req: AuthenticatedRequest, _res: Response, next: NextFunction): void {
-  seedDefaultUsers();
-  const token = extractToken(req);
-  if (!token) {
-    return next();
-  }
-  const payload = verifyToken(token);
-  if (!payload || !payload.email) {
-    return next();
-  }
-
-  const emailCheck = validateAuthEmail(payload.email, { forRegistration: false });
-  if (!emailCheck.ok) {
-    return next();
-  }
-  const normalizedEmail = emailCheck.value;
-  const configuredAdminEmail = (process.env.ADMIN_EMAIL?.trim() || '').toLowerCase();
-
-  let stored = usersByEmail.get(normalizedEmail);
-  if (stored) {
-    if ((stored.tokenVersion ?? 1) !== payload.tv) {
-      return next(); // Session invalidated by password change
+export async function attachUser(
+  req: AuthenticatedRequest,
+  _res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const token = extractToken(req);
+    if (!token) {
+      return next();
     }
-  } else {
-    const safeRole: UserRole =
-      configuredAdminEmail && normalizedEmail === configuredAdminEmail ? 'admin' : 'user';
-    const nameCheck = validateAccountName(payload.name);
-    const safeName = nameCheck.ok ? nameCheck.value : normalizedEmail.split('@')[0];
 
-    stored = {
-      id:
-        typeof payload.sub === 'string' && payload.sub.startsWith('usr-')
-          ? payload.sub
-          : `usr-${crypto.randomUUID().slice(0, 8)}`,
-      name: safeName,
-      email: normalizedEmail,
-      passwordHash: '',
-      role: safeRole,
-      planId: safeRole === 'admin' ? 'agency-monthly' : 'pay-per-doc',
-      creditsRemaining: safeRole === 'admin' ? 999 : 5,
-      tokenVersion: typeof payload.tv === 'number' ? payload.tv : 1,
-      createdAt: new Date().toISOString(),
-    };
-    usersByEmail.set(normalizedEmail, stored);
+    if (isSupabaseConfigured()) {
+      const sbUser = await sbGetUserFromToken(token);
+      if (sbUser) {
+        req.user = sbUser;
+        req.rawAuthToken = token;
+      }
+      return next();
+    }
+
+    seedDefaultUsers();
+    const payload = verifyToken(token);
+    if (!payload || !payload.email) {
+      return next();
+    }
+
+    const emailCheck = validateAuthEmail(payload.email, { forRegistration: false });
+    if (!emailCheck.ok) {
+      return next();
+    }
+    const normalizedEmail = emailCheck.value;
+    const configuredAdminEmail = (process.env.ADMIN_EMAIL?.trim() || '').toLowerCase();
+
+    let stored = usersByEmail.get(normalizedEmail);
+    if (stored) {
+      if ((stored.tokenVersion ?? 1) !== payload.tv) {
+        return next(); // Session invalidated by password change
+      }
+    } else {
+      const safeRole: UserRole =
+        configuredAdminEmail && normalizedEmail === configuredAdminEmail ? 'admin' : 'user';
+      const nameCheck = validateAccountName(payload.name);
+      const safeName = nameCheck.ok ? nameCheck.value : normalizedEmail.split('@')[0];
+
+      stored = {
+        id:
+          typeof payload.sub === 'string' && payload.sub.startsWith('usr-')
+            ? payload.sub
+            : `usr-${crypto.randomUUID().slice(0, 8)}`,
+        name: safeName,
+        email: normalizedEmail,
+        passwordHash: '',
+        role: safeRole,
+        planId: safeRole === 'admin' ? 'agency-monthly' : 'pay-per-doc',
+        creditsRemaining: safeRole === 'admin' ? 999 : 5,
+        tokenVersion: typeof payload.tv === 'number' ? payload.tv : 1,
+        createdAt: new Date().toISOString(),
+      };
+      usersByEmail.set(normalizedEmail, stored);
+    }
+    req.authTokenPayload = payload;
+    req.rawAuthToken = token;
+    req.user = toPublicUser(stored);
+    next();
+  } catch {
+    next();
   }
-  req.authTokenPayload = payload;
-  req.user = toPublicUser(stored);
-  next();
 }
 
 export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {

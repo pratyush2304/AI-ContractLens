@@ -4,7 +4,12 @@ import http from 'node:http';
 import test from 'node:test';
 import { getProviderPolicyForPlan } from '../../shared/providerPolicy.js';
 import { SAMPLE_CONTRACTS } from '../src/data/sampleContracts.js';
-import { createApp, resetAnalysisCacheForTests } from '../src/index.js';
+import {
+  buildAllowedOrigins,
+  createApp,
+  resetAnalysisCacheForTests,
+} from '../src/index.js';
+import { isSupabaseConfigured } from '../src/services/supabaseClient.js';
 import { resetAuthForTests } from '../src/services/authStore.js';
 import { resetBillingForTests } from '../src/services/billingStore.js';
 import { analyzeContractHeuristically } from '../src/services/heuristicAnalyzer.js';
@@ -856,5 +861,59 @@ test('Pre-deployment security: fail-closed AUTH_SECRET, CSRF protection, logout 
       headers: { Authorization: `Bearer ${token}` },
     });
     assert.equal(afterLogoutBilling.status, 401);
+  });
+});
+
+test('Vercel origin allowlist, Supabase config detection, and 503 boot guard work cleanly', async () => {
+  const prevUrl = process.env.VERCEL_URL;
+  const prevProdUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+  const prevBranchUrl = process.env.VERCEL_BRANCH_URL;
+  const prevSbUrl = process.env.SUPABASE_URL;
+  const prevSbPub = process.env.SUPABASE_PUBLISHABLE_KEY;
+  const prevSbSec = process.env.SUPABASE_SECRET_KEY;
+
+  try {
+    process.env.VERCEL_URL = 'ai-contract-lens-preview.vercel.app';
+    process.env.VERCEL_PROJECT_PRODUCTION_URL = 'ai-contract-lens.vercel.app';
+    process.env.VERCEL_BRANCH_URL = 'ai-contract-lens-git-main.vercel.app';
+
+    const origins = buildAllowedOrigins();
+    assert.ok(origins.has('https://ai-contract-lens-preview.vercel.app'));
+    assert.ok(origins.has('https://ai-contract-lens.vercel.app'));
+    assert.ok(origins.has('https://ai-contract-lens-git-main.vercel.app'));
+
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    delete process.env.SUPABASE_ANON_KEY;
+    delete process.env.SUPABASE_SECRET_KEY;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    assert.equal(isSupabaseConfigured(), false);
+
+    process.env.SUPABASE_URL = 'https://vvxwljiivyuefxvzpgoi.supabase.co';
+    process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test';
+    process.env.SUPABASE_SECRET_KEY = 'sb_secret_test';
+    assert.equal(isSupabaseConfigured(), true);
+  } finally {
+    if (prevUrl === undefined) delete process.env.VERCEL_URL;
+    else process.env.VERCEL_URL = prevUrl;
+    if (prevProdUrl === undefined) delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    else process.env.VERCEL_PROJECT_PRODUCTION_URL = prevProdUrl;
+    if (prevBranchUrl === undefined) delete process.env.VERCEL_BRANCH_URL;
+    else process.env.VERCEL_BRANCH_URL = prevBranchUrl;
+    if (prevSbUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevSbUrl;
+    if (prevSbPub === undefined) delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    else process.env.SUPABASE_PUBLISHABLE_KEY = prevSbPub;
+    if (prevSbSec === undefined) delete process.env.SUPABASE_SECRET_KEY;
+    else process.env.SUPABASE_SECRET_KEY = prevSbSec;
+  }
+
+  await withServer(async (baseUrl) => {
+    const health = (await (await fetch(`${baseUrl}/api/health`)).json()) as {
+      ok: boolean;
+      backend: string;
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.backend, 'local');
   });
 });

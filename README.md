@@ -18,11 +18,12 @@
 
 Never ship default passwords or fallback signing keys. Set the required environment variables before deploying:
 
-1. **`AUTH_SECRET`** *(Required in production)*: At least 32 random bytes (e.g. `openssl rand -hex 32`). The server fails closed at startup if `AUTH_SECRET` is missing, weak, or shorter than 32 characters.
-2. **Admin Account Bootstrapping**: No fixed admin password is ever seeded in production. Set `ADMIN_EMAIL` and a strong `ADMIN_PASSWORD` (10+ characters) via environment variables when initializing an admin user.
-3. **`ALLOWED_ORIGINS`**: Comma-separated list of trusted frontend origins for CORS (e.g. `https://your-app.vercel.app`).
-4. **Stripe Billing**: Set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` (verified on `POST /api/billing/webhook`).
-5. **Serverless Persistence (Vercel / Multi-Instance)**: Local `.data/` JSON snapshots are ephemeral in serverless containers. Set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL` and `KV_REST_API_TOKEN`) for durable serverless persistence across cold starts.
+1. **Supabase Auth & Postgres Persistence *(Recommended for Vercel)***: Set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), and `SUPABASE_SECRET_KEY` (or `SUPABASE_SERVICE_ROLE_KEY`, strictly server-side). Schema lives in [`supabase/migrations/0001_contractlens_schema.sql`](supabase/migrations/0001_contractlens_schema.sql) with Row-Level Security enabled on all tables.
+2. **`AUTH_SECRET`** *(Required in production if Supabase is not configured)*: At least 32 random bytes (e.g. `openssl rand -hex 32`). If neither Supabase nor `AUTH_SECRET` is configured in production, `api/index.ts` returns HTTP `503` cleanly and standalone `npm start` fails closed at startup.
+3. **Admin Account Bootstrapping**: No fixed admin password is ever seeded in production. Set `ADMIN_EMAIL` (and `ADMIN_PASSWORD` 10+ characters for standalone local mode) via environment variables when initializing an admin user.
+4. **`ALLOWED_ORIGINS`**: Comma-separated list of trusted frontend origins for CORS (e.g. `https://your-app.vercel.app`). Vercel preview/production hostnames (`VERCEL_URL`, `VERCEL_PROJECT_PRODUCTION_URL`, `VERCEL_BRANCH_URL`) are automatically allowed.
+5. **Stripe Billing**: Set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` (verified on `POST /api/billing/webhook`).
+6. **Fallback Serverless KV**: When Supabase is not configured, you can optionally set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL` and `KV_REST_API_TOKEN`) for durable persistence across serverless cold starts.
 
 ## Privacy & Contract Data Handling
 
