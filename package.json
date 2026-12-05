@@ -18,7 +18,7 @@
     "diff": "^9.0.0",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "lucide-react": "^0.475.0",
+    "lucide-react": "^1.85.0",
     "mammoth": "^1.8.0",
     "multer": "^1.4.5-lts.1",
     "react": "^19.0.0",
