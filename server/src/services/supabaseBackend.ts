@@ -178,6 +178,21 @@ export async function sbRegisterUser(
   });
 
   if (createErr || !created?.user) {
+    const errMsg = (createErr?.message || '').toLowerCase();
+    if (
+      errMsg.includes('invalid api key') ||
+      errMsg.includes('not allowed') ||
+      errMsg.includes('unauthorized') ||
+      createErr?.status === 401 ||
+      createErr?.status === 403
+    ) {
+      throw new Error(
+        'Supabase admin auth failed: verify SUPABASE_SECRET_KEY in Vercel is your Secret key (sb_secret_... or service_role), not the Publishable key.'
+      );
+    }
+    if (!errMsg.includes('already') && !errMsg.includes('exists')) {
+      console.error('Supabase createUser failed:', createErr?.status, createErr?.message);
+    }
     // Anti-enumeration: return generic failure whether email existed or failed validation
     throw new Error(
       'Unable to complete account creation with those details. Please review your input or sign in if you already have an account.'
