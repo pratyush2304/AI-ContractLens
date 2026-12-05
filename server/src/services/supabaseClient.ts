@@ -9,10 +9,17 @@ function readSupabaseEnv(): {
   publishableKey: string;
   secretKey: string;
 } {
-  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const url = (
+    process.env.SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    ''
+  ).trim();
   const publishableKey = (
     process.env.SUPABASE_PUBLISHABLE_KEY ||
     process.env.SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
     process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
     ''
   ).trim();
@@ -22,6 +29,15 @@ function readSupabaseEnv(): {
     ''
   ).trim();
   return { url, publishableKey, secretKey };
+}
+
+export function getMissingSupabaseEnvVars(): string[] {
+  const { url, publishableKey, secretKey } = readSupabaseEnv();
+  const missing: string[] = [];
+  if (!url) missing.push('SUPABASE_URL');
+  if (!publishableKey) missing.push('SUPABASE_PUBLISHABLE_KEY');
+  if (!secretKey) missing.push('SUPABASE_SECRET_KEY');
+  return missing;
 }
 
 export function isSupabaseConfigured(): boolean {

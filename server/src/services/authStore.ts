@@ -8,7 +8,7 @@ import {
 import type { AuditLogEntry, AuthUser, BillingPlanId, UserRole } from '../../../shared/types.js';
 import { loadStoreSnapshot, saveStoreSnapshot } from './persistence.js';
 import { sbGetUserFromToken } from './supabaseBackend.js';
-import { isSupabaseConfigured } from './supabaseClient.js';
+import { getMissingSupabaseEnvVars, isSupabaseConfigured } from './supabaseClient.js';
 
 interface StoredUser {
   id: string;
@@ -67,8 +67,13 @@ export function assertProductionSecurityConfig(): void {
   if (isSupabaseConfigured()) return;
   const secret = process.env.AUTH_SECRET?.trim() || '';
   if (!secret || secret.length < 32 || WEAK_SECRET_VALUES.has(secret.toLowerCase())) {
+    const missingSb = getMissingSupabaseEnvVars();
+    const sbHint =
+      missingSb.length < 3
+        ? `Missing Supabase env vars: ${missingSb.join(', ')}. `
+        : 'Add SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY in Vercel Project Settings -> Environment Variables ';
     throw new Error(
-      'FATAL: AUTH_SECRET environment variable must be set to at least 32 non-placeholder characters when NODE_ENV=production.'
+      `Server auth is not configured in production. ${sbHint}(or set AUTH_SECRET to at least 32 non-placeholder characters) and redeploy.`
     );
   }
 }
