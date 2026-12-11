@@ -9,7 +9,6 @@ import {
   createApp,
   resetAnalysisCacheForTests,
 } from '../src/index.js';
-import { isSupabaseConfigured } from '../src/services/supabaseClient.js';
 import { resetAuthForTests } from '../src/services/authStore.js';
 import { resetBillingForTests } from '../src/services/billingStore.js';
 import { analyzeContractHeuristically } from '../src/services/heuristicAnalyzer.js';
@@ -864,13 +863,10 @@ test('Pre-deployment security: fail-closed AUTH_SECRET, CSRF protection, logout 
   });
 });
 
-test('Vercel origin allowlist, Supabase config detection, and 503 boot guard work cleanly', async () => {
+test('Vercel origin allowlist and 503 boot guard work cleanly', async () => {
   const prevUrl = process.env.VERCEL_URL;
   const prevProdUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL;
   const prevBranchUrl = process.env.VERCEL_BRANCH_URL;
-  const prevSbUrl = process.env.SUPABASE_URL;
-  const prevSbPub = process.env.SUPABASE_PUBLISHABLE_KEY;
-  const prevSbSec = process.env.SUPABASE_SECRET_KEY;
 
   try {
     process.env.VERCEL_URL = 'ai-contract-lens-preview.vercel.app';
@@ -881,18 +877,6 @@ test('Vercel origin allowlist, Supabase config detection, and 503 boot guard wor
     assert.ok(origins.has('https://ai-contract-lens-preview.vercel.app'));
     assert.ok(origins.has('https://ai-contract-lens.vercel.app'));
     assert.ok(origins.has('https://ai-contract-lens-git-main.vercel.app'));
-
-    delete process.env.SUPABASE_URL;
-    delete process.env.SUPABASE_PUBLISHABLE_KEY;
-    delete process.env.SUPABASE_ANON_KEY;
-    delete process.env.SUPABASE_SECRET_KEY;
-    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-    assert.equal(isSupabaseConfigured(), false);
-
-    process.env.SUPABASE_URL = 'https://vvxwljiivyuefxvzpgoi.supabase.co';
-    process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test';
-    process.env.SUPABASE_SECRET_KEY = 'sb_secret_test';
-    assert.equal(isSupabaseConfigured(), true);
   } finally {
     if (prevUrl === undefined) delete process.env.VERCEL_URL;
     else process.env.VERCEL_URL = prevUrl;
@@ -900,12 +884,6 @@ test('Vercel origin allowlist, Supabase config detection, and 503 boot guard wor
     else process.env.VERCEL_PROJECT_PRODUCTION_URL = prevProdUrl;
     if (prevBranchUrl === undefined) delete process.env.VERCEL_BRANCH_URL;
     else process.env.VERCEL_BRANCH_URL = prevBranchUrl;
-    if (prevSbUrl === undefined) delete process.env.SUPABASE_URL;
-    else process.env.SUPABASE_URL = prevSbUrl;
-    if (prevSbPub === undefined) delete process.env.SUPABASE_PUBLISHABLE_KEY;
-    else process.env.SUPABASE_PUBLISHABLE_KEY = prevSbPub;
-    if (prevSbSec === undefined) delete process.env.SUPABASE_SECRET_KEY;
-    else process.env.SUPABASE_SECRET_KEY = prevSbSec;
   }
 
   await withServer(async (baseUrl) => {

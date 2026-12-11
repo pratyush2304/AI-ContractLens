@@ -7,8 +7,6 @@ import {
 } from '../../../shared/authValidation.js';
 import type { AuditLogEntry, AuthUser, BillingPlanId, UserRole } from '../../../shared/types.js';
 import { loadStoreSnapshot, saveStoreSnapshot } from './persistence.js';
-import { sbGetUserFromToken } from './supabaseBackend.js';
-import { getMissingSupabaseEnvVars, isSupabaseConfigured } from './supabaseClient.js';
 
 interface StoredUser {
   id: string;
@@ -64,16 +62,10 @@ let ephemeralDevSecret: string | null = null;
 
 export function assertProductionSecurityConfig(): void {
   if (process.env.NODE_ENV !== 'production') return;
-  if (isSupabaseConfigured()) return;
   const secret = process.env.AUTH_SECRET?.trim() || '';
   if (!secret || secret.length < 32 || WEAK_SECRET_VALUES.has(secret.toLowerCase())) {
-    const missingSb = getMissingSupabaseEnvVars();
-    const sbHint =
-      missingSb.length < 3
-        ? `Missing Supabase env vars: ${missingSb.join(', ')}. `
-        : 'Add SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY in Vercel Project Settings -> Environment Variables ';
     throw new Error(
-      `Server auth is not configured in production. ${sbHint}(or set AUTH_SECRET to at least 32 non-placeholder characters) and redeploy.`
+      'FATAL: AUTH_SECRET environment variable must be set to at least 32 non-placeholder characters when NODE_ENV=production.'
     );
   }
 }
@@ -82,17 +74,6 @@ function getAuthSecret(): string {
   const configured = process.env.AUTH_SECRET?.trim() || '';
   if (configured.length >= 32 && !WEAK_SECRET_VALUES.has(configured.toLowerCase())) {
     return configured;
-  }
-  if (isSupabaseConfigured()) {
-    const sbSecret = (
-      process.env.SUPABASE_SECRET_KEY ||
-      process.env.SUPABASE_SERVICE_ROLE_KEY ||
-      ''
-    ).trim();
-    return crypto
-      .createHmac('sha256', 'contractlens-order-signing-v1')
-      .update(sbSecret)
-      .digest('hex');
   }
   if (process.env.NODE_ENV === 'production') {
     assertProductionSecurityConfig();
@@ -662,15 +643,6 @@ export async function attachUser(
   try {
     const token = extractToken(req);
     if (!token) {
-      return next();
-    }
-
-    if (isSupabaseConfigured()) {
-      const sbUser = await sbGetUserFromToken(token);
-      if (sbUser) {
-        req.user = sbUser;
-        req.rawAuthToken = token;
-      }
       return next();
     }
 
